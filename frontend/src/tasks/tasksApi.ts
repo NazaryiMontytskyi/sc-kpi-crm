@@ -1,5 +1,5 @@
 import { api, type components } from '../api/client';
-import { toProblemError } from '../api/problem';
+import { ApiProblemError, toProblemError } from '../api/problem';
 import type { AttachmentInfo } from './attachmentLogic';
 
 type Schemas = components['schemas'];
@@ -51,12 +51,41 @@ export interface TaskSummary {
   title: string;
   statusId: string;
   priority: TaskPriority;
-  dueDate: string | null;
+  deadline: string | null;
   labels: string[];
   attachmentCount: number;
   authorId: string;
   archived: boolean;
   createdAt: string;
+  /** Parent task when this is a subtask (one level only). */
+  parentId: string | null;
+  /** Optimistic-locking version; sent back as `expectedVersion` on edits so a stale view yields 409. */
+  version: number | null;
+  /** Active assignees (user ids). */
+  assigneeIds: string[];
+}
+
+export type ArtifactType = NonNullable<Schemas['TaskArtifactResponse']['type']>;
+
+export interface TaskAssignee {
+  userId: string;
+  assignedBy: string | null;
+  assignedAt: string | null;
+  active: boolean;
+}
+
+export interface TaskArtifact {
+  id: string;
+  type: ArtifactType;
+  /** Display name: file name for FILE, title or URL for LINK. */
+  name: string;
+  fileId: string | null;
+  fileAvailable: boolean;
+  size: number | null;
+  url: string | null;
+  addedBy: string | null;
+  addedAt: string | null;
+  archived: boolean;
 }
 
 export interface Task extends TaskSummary {
@@ -67,15 +96,23 @@ export interface Task extends TaskSummary {
   attachmentIds: string[];
   /** The same files with metadata for display. */
   attachments: AttachmentInfo[];
-  /** Computed by the backend: every non-canceled resolution is accepted and the task is not yet done. */
-  suggestDone: boolean;
+  /** Issue date (UTC instant), shown in Europe/Kyiv. */
+  issuedAt: string | null;
+  creatorId: string | null;
+  /** Assignee rows of the detail response (active and removed). */
+  assignees: TaskAssignee[];
+  /** All subtasks, archived ones included (render from this list, not from a count). */
+  subtasks: TaskSummary[];
+  artifacts: TaskArtifact[];
+  openSubtaskCount: number;
+  suggestClose: boolean;
 }
 
 export interface TaskInput {
   title: string;
   description?: RichDoc;
   priority: TaskPriority;
-  dueDate?: string;
+  deadline?: string;
   labels: string[];
   customFieldValues: CustomFieldValues;
 }
@@ -106,22 +143,21 @@ export interface CreateCustomFieldInput extends CustomFieldInput {
   type: CustomFieldType;
 }
 
-export type ResolutionState = NonNullable<Schemas['SavedFilterCriteria']['resolutionState']>;
 export type QuickView = NonNullable<Schemas['SavedFilterCriteria']['view']>;
-export const RESOLUTION_STATE_LIST: readonly ResolutionState[] = ['NEW', 'IN_PROGRESS', 'SUBMITTED', 'REWORK', 'ACCEPTED', 'REDIRECTED', 'CANCELED'];
-export const QUICK_VIEWS: readonly QuickView[] = ['MY_RESOLUTIONS', 'ISSUED_BY_ME', 'OVERDUE'];
+export const QUICK_VIEWS: readonly QuickView[] = ['MY_TASKS', 'ISSUED_BY_ME', 'OVERDUE'];
 
 /** The part of a task query that a saved filter stores (no sorting or paging). */
 export interface FilterCriteria {
   spaceId?: string;
   statusId?: string;
   labels: string[];
-  executorId?: string;
-  authorId?: string;
-  resolutionState?: ResolutionState;
+  /** An active assignee of the task. */
+  assignee?: string;
+  /** The creator of the task. */
+  creator?: string;
   view?: QuickView;
-  dueFrom?: string;
-  dueTo?: string;
+  deadlineFrom?: string;
+  deadlineTo?: string;
 }
 
 export interface SavedFilter {
@@ -130,20 +166,19 @@ export interface SavedFilter {
   criteria: FilterCriteria;
 }
 
-export type TaskSortField = 'createdAt' | 'updatedAt' | 'dueDate' | 'title';
+export type TaskSortField = 'createdAt' | 'updatedAt' | 'deadline' | 'title';
 export type SortDirection = 'asc' | 'desc';
 
 export interface TaskQuery {
   spaceId?: string;
   statusId?: string;
   labels: string[];
-  dueFrom?: string;
-  dueTo?: string;
+  deadlineFrom?: string;
+  deadlineTo?: string;
   includeArchived: boolean;
-  /** Resolution filters: executor (or co-executor), author, state; they apply to one and the same resolution. */
-  executorId?: string;
-  authorId?: string;
-  resolutionState?: ResolutionState;
+  /** People filters (spec §3): an active assignee and the creator of the task. */
+  assignee?: string;
+  creator?: string;
   /** Built-in quick view, evaluated by the backend for the current user. */
   view?: QuickView;
   sortBy: TaskSortField;
@@ -210,18 +245,51 @@ function toTaskSummary(t: Schemas['TaskSummaryResponse']): TaskSummary {
     title: t.title ?? '',
     statusId: t.statusId ?? '',
     priority: t.priority ?? 'NORMAL',
-    dueDate: t.dueDate ?? null,
+    deadline: t.deadline ?? null,
     labels: t.labels ?? [],
     attachmentCount: t.attachmentCount ?? 0,
     authorId: t.authorId ?? '',
     archived: t.archived === true,
     createdAt: t.createdAt ?? '',
+    parentId: t.parentId ?? null,
+    version: t.version ?? null,
+    assigneeIds: t.assigneeIds ?? [],
+  };
+}
+
+function toAssignee(a: Schemas['TaskAssigneeResponse']): TaskAssignee {
+  return {
+    userId: a.userId ?? '',
+    assignedBy: a.assignedBy ?? null,
+    assignedAt: a.assignedAt ?? null,
+    active: a.active !== false && !a.removedAt,
+  };
+}
+
+function toArtifact(a: Schemas['TaskArtifactResponse']): TaskArtifact {
+  const type = a.type ?? 'LINK';
+  return {
+    id: a.id ?? '',
+    type,
+    name: a.name ?? (type === 'LINK' ? (a.title ?? a.url ?? '') : ''),
+    fileId: a.fileId ?? null,
+    fileAvailable: a.fileAvailable !== false,
+    size: a.size ?? null,
+    url: a.url ?? null,
+    addedBy: a.addedBy ?? null,
+    addedAt: a.addedAt ?? null,
+    archived: a.archived === true,
   };
 }
 
 function toTask(t: Schemas['TaskResponse']): Task {
+  const assignees = (t.assignees ?? []).map(toAssignee);
   return {
-    ...toTaskSummary({ ...t, attachmentCount: t.attachments?.length ?? 0 }),
+    ...toTaskSummary({
+      ...t,
+      attachmentCount: t.attachments?.length ?? 0,
+      assigneeIds: assignees.filter((a) => a.active).map((a) => a.userId),
+    }),
     description: t.description ?? null,
     customFieldValues: t.customFieldValues ?? {},
     relatedTaskIds: t.relatedTaskIds ?? [],
@@ -229,7 +297,13 @@ function toTask(t: Schemas['TaskResponse']): Task {
     attachments: (t.attachments ?? []).flatMap((a) =>
       a.id ? [{ id: a.id, fileName: a.fileName ?? '', mimeType: a.mimeType ?? '', size: a.size ?? 0 }] : [],
     ),
-    suggestDone: t.suggestDone === true,
+    issuedAt: t.issuedAt ?? null,
+    creatorId: t.creatorId ?? null,
+    assignees,
+    subtasks: (t.subtasks ?? []).map(toTaskSummary),
+    artifacts: (t.artifacts ?? []).map(toArtifact),
+    openSubtaskCount: t.openSubtaskCount ?? 0,
+    suggestClose: t.suggestClose === true,
   };
 }
 
@@ -351,12 +425,11 @@ export async function listTasks(q: TaskQuery): Promise<Paged<TaskSummary>> {
         spaceId: q.spaceId,
         statusId: q.statusId,
         labels: q.labels.length > 0 ? q.labels : undefined,
-        dueFrom: q.dueFrom,
-        dueTo: q.dueTo,
+        deadlineFrom: q.deadlineFrom,
+        deadlineTo: q.deadlineTo,
         includeArchived: q.includeArchived || undefined,
-        executorId: q.executorId,
-        authorId: q.authorId,
-        resolutionState: q.resolutionState,
+        assignee: q.assignee,
+        creator: q.creator,
         view: q.view,
       },
     },
@@ -382,20 +455,118 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
   return toTask(data);
 }
 
-export async function updateTask(id: string, input: TaskInput, relatedTaskIds: string[], attachmentIds: string[]): Promise<Task> {
+export async function updateTask(
+  id: string,
+  input: TaskInput,
+  relatedTaskIds: string[],
+  attachmentIds: string[],
+  expectedVersion?: number,
+): Promise<Task> {
   // PUT replaces all editable fields, so existing related links and attachments are sent back unchanged.
   const { data, error, response } = await api.PUT('/api/v1/tasks/{id}', {
     params: { path: { id } },
-    body: { ...input, relatedTaskIds, attachmentIds },
+    body: { ...input, relatedTaskIds, attachmentIds, expectedVersion },
+  });
+  if (!data) throw taskProblemError(response, error);
+  return toTask(data);
+}
+
+// ---- subtasks, assignees, artifacts (spec ST-2, AS-3, AR-1) --------------------------------------
+
+/** A subtask whose deadline is later than a proposed parent deadline (problem property `conflictingSubtasks`). */
+export interface ConflictingSubtask {
+  id: string;
+  title: string;
+  deadline: string;
+}
+
+export const DEADLINE_BEFORE_SUBTASKS = 'TASK_DEADLINE_BEFORE_SUBTASKS';
+
+/** 422 `TASK_DEADLINE_BEFORE_SUBTASKS` (ST-3) with the subtasks that block the new parent deadline. */
+export class SubtaskDeadlineConflictError extends ApiProblemError {
+  constructor(
+    status: number,
+    readonly conflictingSubtasks: readonly ConflictingSubtask[],
+  ) {
+    super(status, DEADLINE_BEFORE_SUBTASKS);
+  }
+}
+
+/** Reads `conflictingSubtasks` of a problem body; malformed entries are ignored. */
+export function conflictingSubtasksOf(body: unknown): ConflictingSubtask[] {
+  if (typeof body !== 'object' || body === null || !('conflictingSubtasks' in body)) return [];
+  const raw = (body as { conflictingSubtasks?: unknown }).conflictingSubtasks;
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((e: unknown) => {
+    if (typeof e !== 'object' || e === null) return [];
+    const { id, title, deadline } = e as { id?: unknown; title?: unknown; deadline?: unknown };
+    return typeof id === 'string' && typeof title === 'string' && typeof deadline === 'string' ? [{ id, title, deadline }] : [];
+  });
+}
+
+/** Like `toProblemError`, but keeps the conflicting subtasks of an ST-3 rejection. */
+function taskProblemError(response: Response, body: unknown): ApiProblemError {
+  const base = toProblemError(response, body);
+  return base.code === DEADLINE_BEFORE_SUBTASKS ? new SubtaskDeadlineConflictError(base.status, conflictingSubtasksOf(body)) : base;
+}
+
+export interface SubtaskInput {
+  title: string;
+  deadline?: string;
+  /** Omitted: the subtask is for the caller. Anybody else needs `tasks.assign` (ST-2). */
+  assigneeIds?: string[];
+}
+
+/** Adds a subtask to `parentId`; it lives in the parent's space and the caller becomes its creator. */
+export async function createSubtask(parentId: string, input: SubtaskInput): Promise<Task> {
+  const { data, error, response } = await api.POST('/api/v1/tasks/{id}/subtasks', {
+    params: { path: { id: parentId } },
+    body: input,
   });
   if (!data) throw toProblemError(response, error);
   return toTask(data);
 }
 
-export async function changeTaskStatus(id: string, statusId: string): Promise<Task> {
+export async function addAssignee(taskId: string, userId: string): Promise<void> {
+  const { error, response } = await api.POST('/api/v1/tasks/{id}/assignees', {
+    params: { path: { id: taskId } },
+    body: { userId },
+  });
+  if (!response.ok) throw toProblemError(response, error);
+}
+
+/** The assignment is kept with `removedAt` (AS-4). */
+export async function removeAssignee(taskId: string, userId: string): Promise<void> {
+  const { error, response } = await api.DELETE('/api/v1/tasks/{id}/assignees/{userId}', {
+    params: { path: { id: taskId, userId } },
+  });
+  if (!response.ok) throw toProblemError(response, error);
+}
+
+export type ArtifactInput = { type: 'FILE'; fileId: string } | { type: 'LINK'; url: string; title?: string };
+
+export async function addArtifact(taskId: string, input: ArtifactInput): Promise<TaskArtifact> {
+  const { data, error, response } = await api.POST('/api/v1/tasks/{id}/artifacts', {
+    params: { path: { id: taskId } },
+    body: input,
+  });
+  if (!data) throw toProblemError(response, error);
+  return toArtifact(data);
+}
+
+/** The artifact record is archived; an uploaded file stays in storage (AR-3). */
+export async function removeArtifact(taskId: string, artifactId: string): Promise<void> {
+  const { error, response } = await api.DELETE('/api/v1/tasks/{id}/artifacts/{artifactId}', {
+    params: { path: { id: taskId, artifactId } },
+  });
+  if (!response.ok) throw toProblemError(response, error);
+}
+
+/** Changes the status; with `expectedVersion` a concurrent change answers 409 `TASK_VERSION_CONFLICT`. */
+export async function changeTaskStatus(id: string, statusId: string, expectedVersion?: number): Promise<Task> {
   const { data, error, response } = await api.POST('/api/v1/tasks/{id}/status', {
     params: { path: { id } },
-    body: { statusId },
+    body: { statusId, expectedVersion },
   });
   if (!data) throw toProblemError(response, error);
   return toTask(data);
@@ -415,12 +586,22 @@ export async function restoreTask(id: string): Promise<Task> {
 
 // ---- saved filters ---------------------------------------------------------------------------
 
+/** Only the criteria the tracker understands are kept; fields the backend still stores for old filters are dropped. */
 function toSavedFilter(f: Schemas['SavedFilterResponse']): SavedFilter {
   const c = f.criteria ?? {};
   return {
     id: f.id ?? '',
     name: f.name ?? '',
-    criteria: { ...c, labels: c.labels ?? [] },
+    criteria: {
+      spaceId: c.spaceId,
+      statusId: c.statusId,
+      labels: c.labels ?? [],
+      assignee: c.assignee,
+      creator: c.creator,
+      view: c.view,
+      deadlineFrom: c.deadlineFrom,
+      deadlineTo: c.deadlineTo,
+    },
   };
 }
 

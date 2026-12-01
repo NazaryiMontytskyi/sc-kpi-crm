@@ -1,21 +1,64 @@
 import { ApiProblemError, problemMessage } from '../api/problem';
-import type { CurrentUser } from '../auth/CurrentUser';
-import type { CustomField, CustomFieldValues, FilterCriteria, Space, TaskQuery, TaskSummary } from './tasksApi';
+import { hasPermission, type CurrentUser } from '../auth/CurrentUser';
+import type { CustomField, CustomFieldValues, FilterCriteria, Space, StatusCategory, TaskQuery, TaskSummary } from './tasksApi';
 
 export const TASKS_VIEW = 'tasks.view';
 export const TASKS_CREATE = 'tasks.create';
 export const TASKS_ARCHIVE = 'tasks.archive';
 export const SPACES_MANAGE = 'spaces.manage';
+export const TASKS_EDIT_ANY = 'tasks.edit.any';
+export const TASKS_ASSIGN = 'tasks.assign';
 
 export const MAX_TITLE = 300;
 export const MAX_FIELD_TEXT = 2000;
 export const MAX_LABELS = 20;
 export const MAX_LABEL_LENGTH = 50;
 
-/** i18n key for a failed task action; a 403 reads as "no permission" (the backend stays authoritative). */
+export const TASK_VERSION_CONFLICT = 'TASK_VERSION_CONFLICT';
+
+/**
+ * Task codes with their own message (spec §6.5 reload hint, AS-5 contributor rule, AS-1/AS-3 assignee rules,
+ * ST-1/ST-3 subtask rules, AR-2 artifact rules).
+ */
+const TASK_PROBLEM_CODES: readonly string[] = [
+  TASK_VERSION_CONFLICT,
+  'TASK_CONTRIBUTE_FORBIDDEN',
+  'TASK_DEADLINE_BEFORE_SUBTASKS',
+  'SUBTASK_DEADLINE_AFTER_PARENT',
+  'SUBTASK_DEPTH_EXCEEDED',
+  'TASK_ASSIGN_FORBIDDEN',
+  'TASK_ASSIGNEE_INACTIVE',
+  'TASK_ASSIGNEE_DUPLICATE',
+  'TASK_ARTIFACT_INVALID',
+  'TASK_ARTIFACT_FILE_INVALID',
+  'TASK_ARTIFACT_DUPLICATE',
+  'TASK_ARTIFACT_URL_INVALID',
+  'TASK_ARTIFACT_URL_TOO_LONG',
+];
+
+/** i18n key for a failed task action; other 403s read as "no permission" (the backend stays authoritative). */
 export function taskErrorKey(error: unknown): string {
+  if (error instanceof ApiProblemError && error.code && TASK_PROBLEM_CODES.includes(error.code)) return `tasks.errors.${error.code}`;
   if (error instanceof ApiProblemError && error.status === 403) return 'problems.FORBIDDEN';
   return problemMessage(error).key;
+}
+
+/** A stale edit (optimistic locking, spec §6.5): the view must be reloaded before trying again. */
+export function isVersionConflict(error: unknown): boolean {
+  return error instanceof ApiProblemError && error.status === 409 && (error.code === TASK_VERSION_CONFLICT || error.code === undefined);
+}
+
+/**
+ * Whether to offer the status selector: creator, author, an active assignee, `tasks.edit.any` or Admin (AS-5).
+ * Convenience only; the backend `TaskEditPolicy` decides and answers 403 `TASK_CONTRIBUTE_FORBIDDEN` otherwise.
+ */
+export function canChangeStatus(
+  user: CurrentUser | null,
+  task: Pick<TaskSummary, 'authorId' | 'assigneeIds'> & { creatorId?: string | null },
+): boolean {
+  if (!user) return false;
+  if (user.isAdmin || hasPermission(user, TASKS_EDIT_ANY)) return true;
+  return user.id === task.creatorId || user.id === task.authorId || task.assigneeIds.includes(user.id);
 }
 
 /**
@@ -37,7 +80,7 @@ export const DEFAULT_QUERY: TaskQuery = {
 
 /** Number of active filters (shown on the drawer button); sort and paging are not filters. */
 export function activeFilterCount(q: TaskQuery): number {
-  return [q.spaceId, q.statusId, q.dueFrom, q.dueTo, q.executorId, q.authorId, q.resolutionState].filter(Boolean).length + (q.labels.length > 0 ? 1 : 0) + (q.includeArchived ? 1 : 0);
+  return [q.spaceId, q.statusId, q.deadlineFrom, q.deadlineTo, q.assignee, q.creator].filter(Boolean).length + (q.labels.length > 0 ? 1 : 0) + (q.includeArchived ? 1 : 0);
 }
 
 /** The saved-filter part of a query (sorting, paging and the archived switch are not stored). */
@@ -46,12 +89,11 @@ export function criteriaFromQuery(q: TaskQuery): FilterCriteria {
     spaceId: q.spaceId,
     statusId: q.statusId,
     labels: [...q.labels],
-    executorId: q.executorId,
-    authorId: q.authorId,
-    resolutionState: q.resolutionState,
+    assignee: q.assignee,
+    creator: q.creator,
     view: q.view,
-    dueFrom: q.dueFrom,
-    dueTo: q.dueTo,
+    deadlineFrom: q.deadlineFrom,
+    deadlineTo: q.deadlineTo,
   };
 }
 
@@ -62,12 +104,11 @@ export function queryFromCriteria(c: FilterCriteria, base: TaskQuery): TaskQuery
     spaceId: c.spaceId,
     statusId: c.statusId,
     labels: [...c.labels],
-    executorId: c.executorId,
-    authorId: c.authorId,
-    resolutionState: c.resolutionState,
+    assignee: c.assignee,
+    creator: c.creator,
     view: c.view,
-    dueFrom: c.dueFrom,
-    dueTo: c.dueTo,
+    deadlineFrom: c.deadlineFrom,
+    deadlineTo: c.deadlineTo,
     includeArchived: false,
     page: 0,
   };
@@ -78,12 +119,11 @@ const norm = (c: FilterCriteria) =>
     c.spaceId ?? null,
     c.statusId ?? null,
     [...c.labels].sort(),
-    c.executorId ?? null,
-    c.authorId ?? null,
-    c.resolutionState ?? null,
+    c.assignee ?? null,
+    c.creator ?? null,
     c.view ?? null,
-    c.dueFrom ?? null,
-    c.dueTo ?? null,
+    c.deadlineFrom ?? null,
+    c.deadlineTo ?? null,
   ]);
 
 export function sameCriteria(a: FilterCriteria, b: FilterCriteria): boolean {
@@ -100,8 +140,146 @@ export function todayKyiv(now: Date = new Date()): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Kyiv', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
 }
 
-export function isOverdue(task: Pick<TaskSummary, 'dueDate' | 'archived'>, today: string): boolean {
-  return !!task.dueDate && !task.archived && task.dueDate < today;
+export function isOverdue(task: Pick<TaskSummary, 'deadline' | 'archived'>, today: string): boolean {
+  return !!task.deadline && !task.archived && task.deadline < today;
+}
+
+/** Overdue unless the task is already closed (status category DONE or CANCELED). */
+export function isOpenAndOverdue(
+  task: Pick<TaskSummary, 'deadline' | 'archived'>,
+  today: string,
+  category: StatusCategory | undefined,
+): boolean {
+  return category !== 'DONE' && category !== 'CANCELED' && isOverdue(task, today);
+}
+
+// ---- "My tasks" overview (spec UI-4) -----------------------------------------------------------
+
+/** Deadline groups of the overview, in display order. */
+export const DEADLINE_GROUPS = ['OVERDUE', 'THIS_WEEK', 'LATER', 'NO_DEADLINE'] as const;
+export type DeadlineGroup = (typeof DEADLINE_GROUPS)[number];
+
+/** `YYYY-MM-DD` shifted by whole calendar days (pure date arithmetic, no time zone involved). */
+export function addDays(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+
+/**
+ * Last day (Sunday) of the calendar week containing `today`. Weeks run Monday to Sunday as in Ukraine
+ * [ASSUMPTION: "This week" means the rest of the current calendar week, today included].
+ */
+export function endOfWeek(today: string): string {
+  const [y, m, d] = today.split('-').map(Number);
+  const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay(); // 0 = Sunday
+  return addDays(today, (7 - weekday) % 7);
+}
+
+/**
+ * Group of one deadline relative to `today` (a Europe/Kyiv calendar date, see `todayKyiv`): a deadline is due at the
+ * end of its day in Kyiv, so it is overdue only from the next Kyiv day on.
+ */
+export function deadlineGroup(deadline: string | null, today: string): DeadlineGroup {
+  if (!deadline) return 'NO_DEADLINE';
+  if (deadline < today) return 'OVERDUE';
+  return deadline <= endOfWeek(today) ? 'THIS_WEEK' : 'LATER';
+}
+
+export interface TaskOverviewGroups<T> {
+  groups: Record<DeadlineGroup, T[]>;
+  /** Closed tasks (status category DONE/CANCELED); never overdue and kept apart from the deadline groups. */
+  closed: T[];
+  /** Open tasks in all deadline groups. */
+  openCount: number;
+}
+
+type GroupableTask = Pick<TaskSummary, 'id' | 'deadline' | 'title' | 'createdAt' | 'archived'>;
+
+const byDeadline = (a: GroupableTask, b: GroupableTask) =>
+  (a.deadline ?? '').localeCompare(b.deadline ?? '') || a.title.localeCompare(b.title) || a.id.localeCompare(b.id);
+const newestFirst = (a: GroupableTask, b: GroupableTask) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id);
+
+/**
+ * Splits tasks into the overview groups (spec UI-4) using Europe/Kyiv day boundaries of `now`. Archived tasks are
+ * left out; closed ones go to `closed`. Dated groups are sorted by deadline (soonest first), the others newest first.
+ */
+export function groupTasksByDeadline<T extends GroupableTask>(
+  tasks: readonly T[],
+  now: Date,
+  isClosed: (task: T) => boolean = () => false,
+): TaskOverviewGroups<T> {
+  const today = todayKyiv(now);
+  const groups: Record<DeadlineGroup, T[]> = { OVERDUE: [], THIS_WEEK: [], LATER: [], NO_DEADLINE: [] };
+  const closed: T[] = [];
+  for (const task of tasks) {
+    if (task.archived) continue;
+    if (isClosed(task)) closed.push(task);
+    else groups[deadlineGroup(task.deadline, today)].push(task);
+  }
+  groups.OVERDUE.sort(byDeadline);
+  groups.THIS_WEEK.sort(byDeadline);
+  groups.LATER.sort(byDeadline);
+  groups.NO_DEADLINE.sort(newestFirst);
+  closed.sort(newestFirst);
+  const openCount = DEADLINE_GROUPS.reduce((n, g) => n + groups[g].length, 0);
+  return { groups, closed, openCount };
+}
+
+/** Sections of `/tasks` (search param `section`); "My tasks" is the default and has no param. */
+export const TRACKER_SECTIONS = ['my', 'issued', 'all'] as const;
+export type TrackerSection = (typeof TRACKER_SECTIONS)[number];
+
+export function trackerSection(value: string | null): TrackerSection {
+  return (TRACKER_SECTIONS as readonly string[]).includes(value ?? '') ? (value as TrackerSection) : 'my';
+}
+
+// ---- master/detail panel ---------------------------------------------------------------------
+
+/** >= 1024 px: side panel next to the list. */
+export const PANEL_DESKTOP_QUERY = '(min-width: 64em)';
+/** >= 768 px: overlay; below it a full-screen sheet. */
+export const PANEL_TABLET_QUERY = '(min-width: 48em)';
+
+export type PanelVariant = 'side' | 'overlay' | 'sheet';
+
+/** Highlight of the list/board card whose task is open in the panel (anchor token: brand shade 6 light, shade 2 dark). */
+export const SELECTED_CARD_STYLE = {
+  borderColor: 'var(--mantine-color-anchor)',
+  boxShadow: 'inset 4px 0 0 var(--mantine-color-anchor)',
+} as const;
+
+/** How the task panel is presented for the current viewport (spec UI-1, UI-3). */
+export function panelVariant(desktop: boolean, tablet: boolean): PanelVariant {
+  if (desktop) return 'side';
+  return tablet ? 'overlay' : 'sheet';
+}
+
+/**
+ * Search params of the tracker itself (section, view mode and space) kept while tasks open and close; `tab` etc. are
+ * dropped.
+ */
+export const TRACKER_PARAMS = ['section', 'layout', 'space'] as const;
+
+export function trackerSearch(search: string): string {
+  const from = new URLSearchParams(search);
+  const kept = new URLSearchParams();
+  for (const key of TRACKER_PARAMS) {
+    const value = from.get(key);
+    if (value) kept.set(key, value);
+  }
+  const out = kept.toString();
+  return out ? `?${out}` : '';
+}
+
+/** Only http(s) links are rendered as clickable (defence in depth; the backend validates too, AR-2). */
+export function isSafeHttpUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 export function isRealDate(value: string): boolean {
@@ -173,11 +351,11 @@ export function valuesFromDraft(fields: CustomField[], draft: FieldDraft): Custo
 export interface TaskFormValues {
   title: string;
   priority: string;
-  dueDate: string;
+  deadline: string;
   labels: string[];
 }
 
-export type TaskFormErrors = Partial<Record<'title' | 'dueDate' | 'labels', string>>;
+export type TaskFormErrors = Partial<Record<'title' | 'deadline' | 'labels', string>>;
 
 /** Returns i18n keys per invalid field. */
 export function validateTaskForm(v: TaskFormValues): TaskFormErrors {
@@ -185,7 +363,7 @@ export function validateTaskForm(v: TaskFormValues): TaskFormErrors {
   const title = v.title.trim();
   if (title === '') errors.title = 'tasks.validation.titleRequired';
   else if (title.length > MAX_TITLE) errors.title = 'tasks.validation.titleTooLong';
-  if (v.dueDate !== '' && !isRealDate(v.dueDate)) errors.dueDate = 'tasks.validation.dueDateInvalid';
+  if (v.deadline !== '' && !isRealDate(v.deadline)) errors.deadline = 'tasks.validation.dueDateInvalid';
   if (v.labels.length > MAX_LABELS || v.labels.some((l) => l.trim().length > MAX_LABEL_LENGTH)) {
     errors.labels = 'tasks.validation.labelsInvalid';
   }

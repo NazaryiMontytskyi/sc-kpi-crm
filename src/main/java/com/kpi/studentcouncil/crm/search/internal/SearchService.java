@@ -54,7 +54,7 @@ class SearchService {
 							h.restricted())).toList()));
 		}
 		return new SearchResponse(parsed.map(SearchQuery::text).orElse(rawQuery == null ? "" : rawQuery.strip()),
-				groups.get(SearchType.TASK), groups.get(SearchType.RESOLUTION), groups.get(SearchType.ARTICLE),
+				groups.get(SearchType.TASK), groups.get(SearchType.ARTICLE),
 				groups.get(SearchType.PERSON), groups.get(SearchType.ORG_UNIT));
 	}
 

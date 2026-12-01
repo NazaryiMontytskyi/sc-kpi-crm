@@ -1,5 +1,7 @@
 import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  addArtifact,
+  addAssignee,
   addCustomField,
   addStatus,
   archiveCustomField,
@@ -10,12 +12,15 @@ import {
   createSavedFilter,
   createSpace,
   deleteSavedFilter,
+  createSubtask,
   createTask,
   getSpace,
   getTask,
   listSavedFilters,
   listSpaces,
   listTasks,
+  removeArtifact,
+  removeAssignee,
   reorderStatuses,
   restoreSpace,
   restoreTask,
@@ -23,12 +28,15 @@ import {
   updateSpace,
   updateStatus,
   updateTask,
+  type ArtifactInput,
   type CreateCustomFieldInput,
   type CreateTaskInput,
   type CustomFieldInput,
   type FilterCriteria,
+  type QuickView,
   type SpaceInput,
   type StatusInput,
+  type SubtaskInput,
   type TaskInput,
   type TaskQuery,
   type TaskSummary,
@@ -58,6 +66,18 @@ export function useSpaceDetails(ids: string[]) {
   });
 }
 
+/** Like `useSpaceDetails`, plus whether any of them is still loading (a failed one counts as settled). */
+export function useSpaceDetailsState(ids: string[]) {
+  return useQueries({
+    queries: ids.map((id) => ({ queryKey: [...SPACES_KEY, 'one', id], queryFn: () => getSpace(id) })),
+    combine: (results) => {
+      const details = new Map<string, NonNullable<(typeof results)[number]['data']>>();
+      for (const r of results) if (r.data) details.set(r.data.id, r.data);
+      return { details, pending: results.some((r) => r.isPending) };
+    },
+  });
+}
+
 export function useTaskList(query: TaskQuery) {
   return useQuery({
     queryKey: [...TASKS_KEY, 'list', query],
@@ -81,12 +101,27 @@ function useInvalidating<V, R>(fn: (v: V) => Promise<R>, keys: ReadonlyArray<rea
 
 export const useCreateTask = () => useInvalidating((i: CreateTaskInput) => createTask(i), [TASKS_KEY]);
 export const useUpdateTask = () =>
-  useInvalidating((v: { id: string; input: TaskInput; related: string[]; attachments: string[] }) =>
-      updateTask(v.id, v.input, v.related, v.attachments), [TASKS_KEY]);
+  useInvalidating((v: { id: string; input: TaskInput; related: string[]; attachments: string[]; expectedVersion?: number }) =>
+      updateTask(v.id, v.input, v.related, v.attachments, v.expectedVersion), [TASKS_KEY]);
 export const useChangeTaskStatus = () =>
-  useInvalidating((v: { id: string; statusId: string }) => changeTaskStatus(v.id, v.statusId), [TASKS_KEY]);
+  useInvalidating(
+    (v: { id: string; statusId: string; expectedVersion?: number }) => changeTaskStatus(v.id, v.statusId, v.expectedVersion),
+    [TASKS_KEY],
+  );
 export const useArchiveTask = () => useInvalidating((id: string) => archiveTask(id), [TASKS_KEY]);
 export const useRestoreTask = () => useInvalidating((id: string) => restoreTask(id), [TASKS_KEY]);
+
+// Inline panel actions (spec UI-5): each refreshes the task detail, which carries assignees, subtasks and artifacts.
+export const useCreateSubtask = () =>
+  useInvalidating((v: { parentId: string; input: SubtaskInput }) => createSubtask(v.parentId, v.input), [TASKS_KEY]);
+export const useAddAssignee = () =>
+  useInvalidating((v: { taskId: string; userId: string }) => addAssignee(v.taskId, v.userId), [TASKS_KEY]);
+export const useRemoveAssignee = () =>
+  useInvalidating((v: { taskId: string; userId: string }) => removeAssignee(v.taskId, v.userId), [TASKS_KEY]);
+export const useAddArtifact = () =>
+  useInvalidating((v: { taskId: string; input: ArtifactInput }) => addArtifact(v.taskId, v.input), [TASKS_KEY]);
+export const useRemoveArtifact = () =>
+  useInvalidating((v: { taskId: string; artifactId: string }) => removeArtifact(v.taskId, v.artifactId), [TASKS_KEY]);
 
 export const useCreateSpace = () => useInvalidating((i: SpaceInput) => createSpace(i), [SPACES_KEY]);
 export const useUpdateSpace = () =>
@@ -149,11 +184,49 @@ export function useBoardTasks(spaceId: string | undefined) {
   });
 }
 
+/** Quick views behind the "My tasks" overview (spec UI-4): assignee of open tasks, and issued to others. */
+export type OverviewView = Extract<QuickView, 'MY_TASKS' | 'ISSUED_BY_ME'>;
+
+const OVERVIEW_PAGE_SIZE = 100;
+/** A personal overview rarely exceeds a few dozen tasks; beyond this the list says it is truncated. */
+export const OVERVIEW_MAX_PAGES = 5;
+
+export interface OverviewTasks {
+  items: TaskSummary[];
+  /** More tasks exist than were loaded (`OVERVIEW_MAX_PAGES` pages). */
+  truncated: boolean;
+}
+
+/** Every task of a personal quick view (evaluated by the backend for the caller), soonest deadline first. */
+export function useTaskOverview(view: OverviewView) {
+  return useQuery({
+    queryKey: [...TASKS_KEY, 'overview', view],
+    queryFn: async (): Promise<OverviewTasks> => {
+      const items: TaskSummary[] = [];
+      for (let page = 0; page < OVERVIEW_MAX_PAGES; page++) {
+        const res = await listTasks({
+          view,
+          labels: [],
+          includeArchived: false,
+          sortBy: 'deadline',
+          direction: 'asc',
+          page,
+          size: OVERVIEW_PAGE_SIZE,
+        });
+        items.push(...res.items);
+        if (page + 1 >= res.totalPages) return { items, truncated: false };
+      }
+      return { items, truncated: true };
+    },
+  });
+}
+
 /** Moves a card: the board is updated at once and rolled back when the status-change API fails. */
 export function useMoveTask(spaceId: string | undefined) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (v: { id: string; statusId: string }) => changeTaskStatus(v.id, v.statusId),
+    mutationFn: (v: { id: string; statusId: string; expectedVersion?: number }) =>
+      changeTaskStatus(v.id, v.statusId, v.expectedVersion),
     onMutate: async (v) => {
       await qc.cancelQueries({ queryKey: boardKey(spaceId) });
       const previous = qc.getQueryData<TaskSummary[]>(boardKey(spaceId));

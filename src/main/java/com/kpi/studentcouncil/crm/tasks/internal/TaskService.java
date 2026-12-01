@@ -1,15 +1,19 @@
 package com.kpi.studentcouncil.crm.tasks.internal;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
@@ -44,49 +48,63 @@ class TaskService {
 
 	static final String TASK = "Task";
 
-	/** A task together with the data that lives outside its row; {@code attachments} is null in list results. */
-	record TaskView(Task task, Set<UUID> relatedTaskIds, List<FileInfo> attachments, boolean suggestDone) {
+	/**
+	 * A task together with the data that lives outside its row: related ids, its active assignees and the progress of its subtasks ({@link SuggestCloseRule}). {@code attachments}, {@code subtasks} and
+	 * {@code artifacts} are null in list results; in a detail they hold the attachments, the subtasks as list views and
+	 * the active artifacts (spec §7: one request for task, assignees, subtasks and artifacts).
+	 */
+	record TaskView(Task task, Set<UUID> relatedTaskIds, List<FileInfo> attachments, List<TaskAssignee> assignees,
+			SuggestCloseRule.Progress subtaskProgress, List<TaskView> subtasks,
+			List<TaskArtifactService.ArtifactView> artifacts) {
 	}
 
 	/**
-	 * Filters of the task list. The resolution filters ({@code executorId} incl. co-executors, {@code authorId},
-	 * {@code resolutionState}, {@code view}) are combined on one and the same non-archived resolution of the task.
+	 * Filters of the task list. {@code assignee} matches an active assignee, {@code creator} the creator,
+	 * {@code overdue} (when true) open, non-archived tasks past their deadline, {@code view} a quick view evaluated for
+	 * the caller ({@link TaskSpecs}), {@code parentId} the subtasks of that task.
 	 */
-	record TaskFilter(UUID spaceId, UUID statusId, Collection<String> labels, LocalDate dueFrom, LocalDate dueTo,
-			boolean includeArchived, UUID executorId, UUID authorId, ResolutionState resolutionState, TaskQuickView view) {
+	record TaskFilter(UUID spaceId, UUID statusId, Collection<String> labels, LocalDate deadlineFrom,
+			LocalDate deadlineTo, boolean includeArchived, UUID assignee, UUID creator, boolean overdue,
+			TaskQuickView view, UUID parentId) {
 
-		TaskFilter(UUID spaceId, UUID statusId, Collection<String> labels, LocalDate dueFrom, LocalDate dueTo,
-				boolean includeArchived) {
-			this(spaceId, statusId, labels, dueFrom, dueTo, includeArchived, null, null, null, null);
+		TaskFilter(UUID spaceId, UUID statusId, Collection<String> labels, LocalDate deadlineFrom,
+				LocalDate deadlineTo, boolean includeArchived) {
+			this(spaceId, statusId, labels, deadlineFrom, deadlineTo, includeArchived, null, null, false, null, null);
 		}
 	}
 
+	static final String TASK_ASSIGNEE = "TaskAssignee";
+
 	private final TaskRepository tasks;
+	private final TaskAssigneeRepository assignees;
 	private final TaskLinkRepository links;
 	private final SpaceRepository spaces;
 	private final SpaceStatusRepository statuses;
-	private final ResolutionRepository resolutions;
 	private final CustomFieldDefinitionRepository fields;
 	private final FileService files;
 	private final UserDirectory users;
 	private final TaskEditPolicy editPolicy;
+	private final TaskArtifactService artifacts;
 	private final AuditPublisher audit;
 	private final ActorProvider actors;
 	private final ApplicationEventPublisher events;
 	private final Clock clock;
 
-	TaskService(TaskRepository tasks, TaskLinkRepository links, SpaceRepository spaces, SpaceStatusRepository statuses,
-			ResolutionRepository resolutions, CustomFieldDefinitionRepository fields, FileService files, UserDirectory users, TaskEditPolicy editPolicy,
-			AuditPublisher audit, ActorProvider actors, ApplicationEventPublisher events, Clock clock) {
+	TaskService(TaskRepository tasks, TaskAssigneeRepository assignees, TaskLinkRepository links,
+			SpaceRepository spaces, SpaceStatusRepository statuses, CustomFieldDefinitionRepository fields,
+			FileService files, UserDirectory users, TaskEditPolicy editPolicy,
+			TaskArtifactService artifacts, AuditPublisher audit, ActorProvider actors, ApplicationEventPublisher events,
+			Clock clock) {
 		this.tasks = tasks;
+		this.assignees = assignees;
 		this.links = links;
 		this.spaces = spaces;
 		this.statuses = statuses;
-		this.resolutions = resolutions;
 		this.fields = fields;
 		this.files = files;
 		this.users = users;
 		this.editPolicy = editPolicy;
+		this.artifacts = artifacts;
 		this.audit = audit;
 		this.actors = actors;
 		this.events = events;
@@ -97,12 +115,62 @@ class TaskService {
 
 	@Transactional
 	TaskView create(UUID spaceId, String title, Map<String, Object> description, UUID statusId, TaskPriority priority,
-			LocalDate dueDate, Collection<String> labels, Map<String, Object> customFieldValues,
+			LocalDate deadline, Collection<String> labels, Map<String, Object> customFieldValues,
 			Collection<UUID> attachmentIds, Collection<UUID> relatedTaskIds) {
-		Space space = spaces.lockById(spaceId).orElseThrow(() -> new NotFoundException(SpaceService.SPACE, spaceId));
-		if (space.isArchived()) {
-			throw new ConflictException("SPACE_ARCHIVED");
+		lockActiveSpace(spaceId);
+		Task saved = insert(spaceId, null, title, description, statusId, priority, deadline, labels,
+				customFieldValues, attachmentIds, relatedTaskIds);
+		return view(saved);
+	}
+
+	/**
+	 * Creates a subtask of {@code parentId} (ST-1, ST-2, ST-3) in the parent's space. The parent must be a non-archived
+	 * top-level task (409 {@code TASK_ARCHIVED}, 422 {@code SUBTASK_DEPTH_EXCEEDED}); the deadline must not be later
+	 * than the parent's (422 {@code SUBTASK_DEADLINE_AFTER_PARENT}). {@code assigneeIds} null means "for myself"; an
+	 * empty list creates it unassigned. Assigning another user needs {@code tasks.assign} ({@link AssigneeRules}, 403
+	 * {@code TASK_ASSIGN_FORBIDDEN}); assignees must be active (422 {@code TASK_ASSIGNEE_INACTIVE}). Audits the
+	 * creation and each assignment and publishes {@code CREATED}, {@code ASSIGNED} (per assignee) and, on the parent,
+	 * {@code SUBTASK_ADDED}.
+	 */
+	@Transactional
+	TaskView createSubtask(UUID parentId, String title, Map<String, Object> description, UUID statusId,
+			TaskPriority priority, LocalDate deadline, Collection<String> labels, Map<String, Object> customFieldValues,
+			Collection<UUID> assigneeIds) {
+		UUID spaceId = require(parentId).getSpaceId();
+		lockActiveSpace(spaceId);
+		Task parent = lockActive(parentId);
+		SubtaskRules.assertCanHaveSubtasks(parent.getParentTaskId());
+		UUID actor = actors.currentActorId();
+		List<UUID> targets = assigneeIds == null ? List.of(actor)
+				: List.copyOf(new LinkedHashSet<>(assigneeIds.stream().filter(Objects::nonNull).toList()));
+		// the caller becomes the creator of the subtask: AssigneeRules decide on that basis (ST-2)
+		Task draft = new Task(spaceId, parentId, actor, clock.instant(), title.strip(), null, parent.getStatusId(),
+				TaskPriority.NORMAL, null, Set.of(), List.of(), Map.of());
+		targets.forEach(target -> editPolicy.assertCanManageAssignee(draft, target));
+		if (targets.stream().anyMatch(target -> !users.isActive(target))) {
+			throw new BusinessRuleException("TASK_ASSIGNEE_INACTIVE");
 		}
+		SubtaskRules.assertWithinParent(deadline, parent.getDeadline());
+
+		Task saved = insert(spaceId, parentId, title, description, statusId, priority, deadline, labels,
+				customFieldValues, null, null);
+		for (UUID target : targets) {
+			List<String> before = activeAssigneeIds(saved.getId());
+			TaskAssignee row = assignees.saveAndFlush(new TaskAssignee(saved.getId(), target, actor, clock.instant()));
+			audit.publish(AuditAction.UPDATE, TASK, saved.getId(), assigneeSnapshot(before, null),
+					assigneeSnapshot(activeAssigneeIds(saved.getId()), row.auditSnapshot()));
+			events.publishEvent(new TaskEvent(TaskEvent.Kind.ASSIGNED, saved.getId(), spaceId, saved.getStatusId(),
+					saved.getCreatorId(), actor, target, null, null, saved.getDeadline()));
+		}
+		events.publishEvent(new TaskEvent(TaskEvent.Kind.SUBTASK_ADDED, parentId, spaceId, parent.getStatusId(),
+				parent.getCreatorId(), actor, null, null, null, parent.getDeadline(), saved.getId()));
+		return view(saved);
+	}
+
+	/** Validates and saves a new task (the space is already locked), audits it and publishes {@code CREATED}. */
+	private Task insert(UUID spaceId, UUID parentId, String title, Map<String, Object> description, UUID statusId,
+			TaskPriority priority, LocalDate deadline, Collection<String> labels, Map<String, Object> customFieldValues,
+			Collection<UUID> attachmentIds, Collection<UUID> relatedTaskIds) {
 		UUID status = resolveInitialStatus(spaceId, statusId);
 		Map<String, Object> values = TaskRules.validateCustomFields(fieldRules(spaceId), customFieldValues,
 				users::exists);
@@ -112,23 +180,45 @@ class TaskService {
 		assertLinkable(related);
 		Set<String> normalizedLabels = TaskRules.normalizeLabels(labels);
 
-		Task saved = tasks.save(new Task(spaceId, title.strip(), description, status,
-				priority == null ? TaskPriority.NORMAL : priority, dueDate, normalizedLabels, attachments, values));
+		Task saved = tasks.save(new Task(spaceId, parentId, actors.currentActorId(), clock.instant(), title.strip(),
+				description, status, priority == null ? TaskPriority.NORMAL : priority, deadline, normalizedLabels,
+				attachments, values));
 		Map<UUID, Set<UUID>> counterpartsBefore = relatedOfAll(related);
 		related.forEach(other -> links.save(new TaskLink(TaskLinkId.of(saved.getId(), other))));
 		audit.publish(AuditAction.CREATE, TASK, saved.getId(), null, saved.auditSnapshot(related));
 		auditCounterparts(counterpartsBefore);
+		artifacts.syncLegacyAttachments(saved.getId(), List.of(), attachments);
 		publish(TaskEvent.Kind.CREATED, saved);
-		return view(saved, related);
+		return saved;
 	}
 
-	/** Replaces the editable fields. Author or Admin only ({@link TaskEditPolicy}). */
+	private Space lockActiveSpace(UUID spaceId) {
+		Space space = spaces.lockById(spaceId).orElseThrow(() -> new NotFoundException(SpaceService.SPACE, spaceId));
+		if (space.isArchived()) {
+			throw new ConflictException("SPACE_ARCHIVED");
+		}
+		return space;
+	}
+
+	/**
+	 * Replaces the editable fields. Author or Admin only ({@link TaskEditPolicy}). {@code expectedVersion} (optional) is
+	 * the version the caller edited; a different current version is a conflict (409 {@code TASK_VERSION_CONFLICT}).
+	 * An edit that changes nothing is not saved, audited or published; a moved deadline additionally publishes
+	 * {@code DEADLINE_CHANGED}. Only a changed deadline is checked against the subtask rules (ST-3,
+	 * {@link SubtaskRules}): a subtask's against its parent (422 {@code SUBTASK_DEADLINE_AFTER_PARENT}), a parent's
+	 * against its non-archived subtasks (422 {@code TASK_DEADLINE_BEFORE_SUBTASKS} naming them); a rejected edit
+	 * changes nothing. Edits that keep the deadline never fail on it (subtasks created by migration V28).
+	 */
 	@Transactional
-	TaskView update(UUID id, String title, Map<String, Object> description, TaskPriority priority, LocalDate dueDate,
-			Collection<String> labels, Map<String, Object> customFieldValues, Collection<UUID> attachmentIds,
-			Collection<UUID> relatedTaskIds) {
+	TaskView update(UUID id, Long expectedVersion, String title, Map<String, Object> description,
+			TaskPriority priority, LocalDate deadline, Collection<String> labels, Map<String, Object> customFieldValues,
+			Collection<UUID> attachmentIds, Collection<UUID> relatedTaskIds) {
+		// a subtask's deadline is checked against its parent: lock the parent first (parent -> subtask lock order)
+		UUID parentId = require(id).getParentTaskId();
+		Task parent = parentId == null ? null : lock(parentId);
 		Task task = lockActive(id);
 		editPolicy.assertCanEdit(task);
+		task.assertVersion(expectedVersion);
 
 		Map<String, Object> values = new LinkedHashMap<>(TaskRules.validateCustomFields(fieldRules(task.getSpaceId()),
 				customFieldValues, users::exists));
@@ -147,11 +237,22 @@ class TaskService {
 		Set<UUID> currentRelated = relatedOf(id);
 		assertLinkable(without(related, currentRelated));
 		Set<String> normalizedLabels = TaskRules.normalizeLabels(labels);
+		String newTitle = title.strip();
+		TaskPriority newPriority = priority == null ? TaskPriority.NORMAL : priority;
+		if (unchanged(task, newTitle, description, newPriority, deadline, normalizedLabels, attachments, values)
+				&& related.equals(currentRelated)) {
+			return view(task); // a no-op edit: nothing saved, audited or published (spec 6.4)
+		}
+		if (!Objects.equals(task.getDeadline(), deadline)) {
+			assertDeadlineMove(task, parent, deadline);
+		}
 
 		Map<String, Object> before = task.auditSnapshot(currentRelated);
-		task.update(title.strip(), description, priority == null ? TaskPriority.NORMAL : priority, dueDate,
-				normalizedLabels, attachments, values);
+		LocalDate previousDeadline = task.getDeadline();
+		List<UUID> previousAttachments = task.getAttachmentIds();
+		task.update(newTitle, description, newPriority, deadline, normalizedLabels, attachments, values);
 		Task saved = tasks.save(task);
+		tasks.flush(); // the new version is part of the audit snapshot and of the response
 
 		Set<UUID> touched = new LinkedHashSet<>(related);
 		touched.addAll(currentRelated);
@@ -160,47 +261,91 @@ class TaskService {
 		without(currentRelated, related).forEach(o -> links.delete(new TaskLink(TaskLinkId.of(id, o))));
 		audit.publish(AuditAction.UPDATE, TASK, id, before, saved.auditSnapshot(related));
 		auditCounterparts(counterpartsBefore);
+		artifacts.syncLegacyAttachments(id, previousAttachments, attachments);
 		publish(TaskEvent.Kind.UPDATED, saved);
-		return view(saved, related);
+		if (!Objects.equals(previousDeadline, saved.getDeadline())) {
+			events.publishEvent(new TaskEvent(TaskEvent.Kind.DEADLINE_CHANGED, id, saved.getSpaceId(),
+					saved.getStatusId(), saved.getCreatorId(), actors.currentActorId(), null, null, previousDeadline,
+					saved.getDeadline()));
+		}
+		return view(saved);
 	}
 
-	/** Moves the task to another status of its space. Same rule as editing. */
+	/** ST-3 for a changed deadline; throws before anything is modified. */
+	private void assertDeadlineMove(Task task, Task parent, LocalDate deadline) {
+		if (parent != null) {
+			SubtaskRules.assertWithinParent(deadline, parent.getDeadline());
+			return;
+		}
+		List<SubtaskRules.Subtask> subtasks = tasks.findByParentTaskIdOrderByIssuedAtAscIdAsc(task.getId()).stream()
+				.filter(t -> !t.isArchived())
+				.map(t -> new SubtaskRules.Subtask(t.getId(), t.getTitle(), t.getDeadline())).toList();
+		List<SubtaskRules.Subtask> conflicts = SubtaskRules.conflicting(task.getDeadline(), deadline, subtasks);
+		if (!conflicts.isEmpty()) {
+			throw new SubtaskDeadlineConflictException(conflicts);
+		}
+	}
+
+	/**
+	 * Moves the task to another status of its space: the creator, an active assignee, {@code tasks.edit.any} or an
+	 * Admin (AS-5, {@link TaskEditPolicy}); same optional version check as editing. Moving to the current status is a
+	 * no-op (nothing audited or published).
+	 */
 	@Transactional
-	TaskView changeStatus(UUID id, UUID statusId) {
+	TaskView changeStatus(UUID id, Long expectedVersion, UUID statusId) {
 		UUID spaceId = require(id).getSpaceId();
 		spaces.lockById(spaceId).orElseThrow(() -> new NotFoundException(SpaceService.SPACE, spaceId));
 		Task task = lockActive(id);
 		editPolicy.assertCanChangeStatus(task);
+		task.assertVersion(expectedVersion);
 		SpaceStatus target = statuses.findBySpaceIdAndArchivedAtIsNullOrderByPositionAscIdAsc(task.getSpaceId())
 				.stream().filter(s -> s.getId().equals(statusId)).findFirst()
 				.orElseThrow(() -> new BusinessRuleException("TASK_STATUS_NOT_IN_SPACE"));
 		Set<UUID> related = relatedOf(id);
 		if (!target.getId().equals(task.getStatusId())) {
 			Map<String, Object> before = task.auditSnapshot(related);
+			UUID previousStatus = task.getStatusId();
 			task.changeStatus(target.getId());
 			tasks.save(task);
+			tasks.flush();
 			audit.publish(AuditAction.UPDATE, TASK, id, before, task.auditSnapshot(related));
-			publish(TaskEvent.Kind.UPDATED, task);
+			events.publishEvent(new TaskEvent(TaskEvent.Kind.STATUS_CHANGED, id, task.getSpaceId(), task.getStatusId(),
+					task.getCreatorId(), actors.currentActorId(), null, previousStatus, null, task.getDeadline()));
 		}
-		return view(task, related);
+		return view(task);
 	}
 
+	/**
+	 * Archives the task and, in the same transaction, every non-archived subtask (TM-4), all with the same archive
+	 * instant and actor; each archived task is audited and publishes {@code ARCHIVED}. Nothing is deleted.
+	 */
 	@Transactional
 	TaskView archive(UUID id) {
 		Task task = lock(id);
-		Set<UUID> related = relatedOf(id);
-		Map<String, Object> before = task.auditSnapshot(related);
-		task.archive(actors.currentActorId(), clock.instant());
-		Task saved = tasks.save(task);
-		audit.publish(AuditAction.ARCHIVE, TASK, id, before, saved.auditSnapshot(related));
-		publish(TaskEvent.Kind.ARCHIVED, saved);
-		return view(saved, related);
+		// one instant (database precision) for the whole cascade: restore recognises the cascaded subtasks by it
+		Instant at = clock.instant().truncatedTo(ChronoUnit.MICROS);
+		UUID actor = actors.currentActorId();
+		archiveOne(task, actor, at);
+		for (Task subtask : tasks.lockByParentTaskId(id)) {
+			if (!subtask.isArchived()) {
+				archiveOne(subtask, actor, at);
+			}
+		}
+		return view(task);
 	}
 
+	/**
+	 * Restores the task and only the subtasks archived together with it by the cascade
+	 * ({@link SubtaskRules#archivedWithParent}); subtasks archived on their own before stay archived. A subtask cannot
+	 * be restored while its parent is archived (409 {@code TASK_PARENT_ARCHIVED}). Each restored task is audited and
+	 * publishes {@code RESTORED}.
+	 */
 	@Transactional
 	TaskView restore(UUID id) {
-		UUID spaceId = require(id).getSpaceId();
+		Task current = require(id);
+		UUID spaceId = current.getSpaceId();
 		Space space = spaces.lockById(spaceId).orElseThrow(() -> new NotFoundException(SpaceService.SPACE, spaceId));
+		Task parent = current.getParentTaskId() == null ? null : lock(current.getParentTaskId());
 		Task task = lock(id);
 		if (!task.isArchived()) {
 			throw new ConflictException("NOT_ARCHIVED");
@@ -208,21 +353,115 @@ class TaskService {
 		if (space.isArchived()) {
 			throw new ConflictException("SPACE_ARCHIVED");
 		}
-		Set<UUID> related = relatedOf(id);
+		if (parent != null && parent.isArchived()) {
+			throw new ConflictException("TASK_PARENT_ARCHIVED");
+		}
+		Instant archivedAt = task.getArchivedAt();
+		UUID archivedBy = task.getArchivedBy();
+		restoreOne(task);
+		for (Task subtask : tasks.lockByParentTaskId(id)) {
+			if (subtask.isArchived() && SubtaskRules.archivedWithParent(subtask.getArchivedAt(),
+					subtask.getArchivedBy(), archivedAt, archivedBy)) {
+				restoreOne(subtask);
+			}
+		}
+		return view(task);
+	}
+
+	private void archiveOne(Task task, UUID actor, Instant at) {
+		Set<UUID> related = relatedOf(task.getId());
+		Map<String, Object> before = task.auditSnapshot(related);
+		task.archive(actor, at);
+		Task saved = tasks.save(task);
+		tasks.flush();
+		audit.publish(AuditAction.ARCHIVE, TASK, task.getId(), before, saved.auditSnapshot(related));
+		publish(TaskEvent.Kind.ARCHIVED, saved);
+	}
+
+	private void restoreOne(Task task) {
+		Set<UUID> related = relatedOf(task.getId());
 		Map<String, Object> before = task.auditSnapshot(related);
 		task.restore();
 		Task saved = tasks.save(task);
-		audit.publish(AuditAction.RESTORE, TASK, id, before, saved.auditSnapshot(related));
+		tasks.flush();
+		audit.publish(AuditAction.RESTORE, TASK, task.getId(), before, saved.auditSnapshot(related));
 		publish(TaskEvent.Kind.RESTORED, saved);
-		return view(saved, related);
+	}
+
+	// ---- assignees (AS-1..AS-5) ----
+
+	/**
+	 * Adds an active assignee. Rights: {@link AssigneeRules} (403 {@code TASK_ASSIGN_FORBIDDEN}); the user must be an
+	 * active account (422 {@code TASK_ASSIGNEE_INACTIVE}); a user is an active assignee at most once (409
+	 * {@code TASK_ASSIGNEE_DUPLICATE}); archived tasks are not changed (409 {@code TASK_ARCHIVED}).
+	 */
+	@Transactional
+	TaskAssignee assign(UUID taskId, UUID userId) {
+		Task task = lockActive(taskId);
+		editPolicy.assertCanManageAssignee(task, userId);
+		if (!users.isActive(userId)) {
+			throw new BusinessRuleException("TASK_ASSIGNEE_INACTIVE");
+		}
+		if (assignees.existsByTaskIdAndUserIdAndRemovedAtIsNull(taskId, userId)) {
+			throw new ConflictException("TASK_ASSIGNEE_DUPLICATE");
+		}
+		List<String> before = activeAssigneeIds(taskId);
+		UUID actor = actors.currentActorId();
+		TaskAssignee saved = assignees.saveAndFlush(new TaskAssignee(taskId, userId, actor, clock.instant()));
+		audit.publish(AuditAction.UPDATE, TASK, taskId, assigneeSnapshot(before, null),
+				assigneeSnapshot(activeAssigneeIds(taskId), saved.auditSnapshot()));
+		events.publishEvent(new TaskEvent(TaskEvent.Kind.ASSIGNED, taskId, task.getSpaceId(), task.getStatusId(),
+				task.getCreatorId(), actor, userId, null, null, task.getDeadline()));
+		return saved;
+	}
+
+	/**
+	 * Ends an active assignment: the row stays with {@code removedAt} (AS-4). Same rights as adding; 404 when the user
+	 * is not an active assignee of the task.
+	 */
+	@Transactional
+	TaskAssignee unassign(UUID taskId, UUID userId) {
+		Task task = lockActive(taskId);
+		editPolicy.assertCanManageAssignee(task, userId);
+		TaskAssignee row = assignees.findByTaskIdAndUserIdAndRemovedAtIsNull(taskId, userId)
+				.orElseThrow(() -> new NotFoundException(TASK_ASSIGNEE, userId));
+		List<String> before = activeAssigneeIds(taskId);
+		Map<String, Object> rowBefore = row.auditSnapshot();
+		UUID actor = actors.currentActorId();
+		row.remove(actor, clock.instant());
+		TaskAssignee saved = assignees.saveAndFlush(row);
+		audit.publish(AuditAction.UPDATE, TASK, taskId, assigneeSnapshot(before, rowBefore),
+				assigneeSnapshot(activeAssigneeIds(taskId), saved.auditSnapshot()));
+		events.publishEvent(new TaskEvent(TaskEvent.Kind.UNASSIGNED, taskId, task.getSpaceId(), task.getStatusId(),
+				task.getCreatorId(), actor, userId, null, null, task.getDeadline()));
+		return saved;
+	}
+
+	/** Assignees of a task (archived tasks too), oldest first; removed ones only with {@code includeRemoved}. */
+	@Transactional(readOnly = true)
+	List<TaskAssignee> assignees(UUID taskId, boolean includeRemoved) {
+		require(taskId);
+		return includeRemoved ? assignees.findByTaskIdOrderByAssignedAtAscIdAsc(taskId)
+				: assignees.findByTaskIdAndRemovedAtIsNullOrderByAssignedAtAscIdAsc(taskId);
 	}
 
 	// ---- queries ----
 
+	/** A task with its attachments, active assignees and subtasks (spec §7: one request opens the panel). */
 	@Transactional(readOnly = true)
 	TaskView get(UUID id) {
-		Task task = require(id);
-		return view(task, relatedOf(id));
+		return view(require(id));
+	}
+
+	/**
+	 * Subtasks of a task (of an archived one too) as list views, oldest issue first; archived subtasks only with
+	 * {@code includeArchived}.
+	 */
+	@Transactional(readOnly = true)
+	List<TaskView> subtasks(UUID parentId, boolean includeArchived) {
+		require(parentId);
+		return views(tasks.findByParentTaskIdOrderByIssuedAtAscIdAsc(parentId).stream()
+				.filter(t -> includeArchived || !t.isArchived()).toList(), false);
 	}
 
 	@Transactional(readOnly = true)
@@ -237,11 +476,28 @@ class TaskService {
 		if (filter.statusId() != null) {
 			spec = spec.and((root, query, cb) -> cb.equal(root.get("statusId"), filter.statusId()));
 		}
-		if (filter.dueFrom() != null) {
-			spec = spec.and((root, query, cb) -> cb.greaterThanOrEqualTo(root.<LocalDate>get("dueDate"), filter.dueFrom()));
+		if (filter.deadlineFrom() != null) {
+			spec = spec.and((root, query, cb) -> cb.greaterThanOrEqualTo(root.<LocalDate>get("deadline"),
+					filter.deadlineFrom()));
 		}
-		if (filter.dueTo() != null) {
-			spec = spec.and((root, query, cb) -> cb.lessThanOrEqualTo(root.<LocalDate>get("dueDate"), filter.dueTo()));
+		if (filter.deadlineTo() != null) {
+			spec = spec.and((root, query, cb) -> cb.lessThanOrEqualTo(root.<LocalDate>get("deadline"),
+					filter.deadlineTo()));
+		}
+		if (filter.assignee() != null) {
+			spec = spec.and(TaskSpecs.assignee(filter.assignee()));
+		}
+		if (filter.creator() != null) {
+			spec = spec.and(TaskSpecs.creator(filter.creator()));
+		}
+		if (filter.parentId() != null) {
+			spec = spec.and((root, query, cb) -> cb.equal(root.get("parentTaskId"), filter.parentId()));
+		}
+		if (filter.overdue()) {
+			spec = spec.and(TaskSpecs.overdue(clock));
+		}
+		if (filter.view() != null) {
+			spec = spec.and(TaskSpecs.view(filter.view(), actors.currentActorId(), clock));
 		}
 		Set<String> labels = filter.labels() == null || filter.labels().isEmpty() ? Set.of()
 				: TaskRules.normalizeLabels(filter.labels());
@@ -250,18 +506,10 @@ class TaskService {
 			spec = spec.and((root, query, cb) -> cb.or(labels.stream()
 					.map(label -> cb.isMember(label, root.<Set<String>>get("labels"))).toArray(jakarta.persistence.criteria.Predicate[]::new)));
 		}
-		spec = spec.and(TaskResolutionSpecs.of(filter, actors.currentActorId(), clock));
 		Page<Task> page = tasks.findAll(spec, pageable);
-		Map<UUID, Set<UUID>> related = relatedOfAll(page.getContent().stream().map(Task::getId).toList());
-		Map<UUID, Boolean> suggestions = suggestDoneOfAll(page.getContent());
-		return page.map(t -> new TaskView(t, related.getOrDefault(t.getId(), Set.of()), null,
-				suggestions.getOrDefault(t.getId(), false)));
-	}
-
-	/** Whether the "all resolutions accepted" suggestion applies to the task ({@link SuggestDoneRule}); never changes it. */
-	@Transactional(readOnly = true)
-	boolean suggestDone(UUID taskId) {
-		return suggestDoneOfAll(List.of(require(taskId))).getOrDefault(taskId, false);
+		Map<UUID, TaskView> built = new HashMap<>();
+		views(page.getContent(), false).forEach(v -> built.put(v.task().getId(), v));
+		return page.map(t -> built.get(t.getId()));
 	}
 
 	// ---- status usage (SpaceStatusUsageGuard) ----
@@ -279,6 +527,7 @@ class TaskService {
 			Map<String, Object> before = task.auditSnapshot(related);
 			task.changeStatus(toStatusId);
 			Task saved = tasks.save(task);
+			tasks.flush();
 			audit.publish(AuditAction.UPDATE, TASK, task.getId(), before, saved.auditSnapshot(related));
 			publish(TaskEvent.Kind.UPDATED, saved);
 		}
@@ -286,33 +535,65 @@ class TaskService {
 
 	// ---- helpers ----
 
-	private TaskView view(Task task, Set<UUID> related) {
-		return new TaskView(task, related, attachmentInfos(task),
-				suggestDoneOfAll(List.of(task)).getOrDefault(task.getId(), false));
+	/** The detail view of one task. */
+	private TaskView view(Task task) {
+		return views(List.of(task), true).get(0);
 	}
 
-	/** Two batched queries (resolution states, status categories) for any number of tasks. */
-	private Map<UUID, Boolean> suggestDoneOfAll(Collection<Task> list) {
-		Map<UUID, Boolean> result = new HashMap<>();
+	/**
+	 * Views of the given tasks, in order, with a fixed number of batched queries (links, active
+	 * assignees, subtasks, status categories). A detail ({@code detail}) adds attachments, the active artifacts (one
+	 * more query) and the subtasks: the non-archived ones, or every subtask when the task itself is archived (so an
+	 * archived task still shows what was archived with it).
+	 */
+	private List<TaskView> views(List<Task> list, boolean detail) {
 		if (list.isEmpty()) {
-			return result;
+			return List.of();
 		}
-		Map<UUID, List<SuggestDoneRule.Node>> states = new HashMap<>();
-		for (ResolutionRepository.TaskResolutionState row : resolutions
-				.findActiveStatesByTaskIdIn(list.stream().map(Task::getId).toList())) {
-			states.computeIfAbsent(row.taskId(), k -> new ArrayList<>()).add(new SuggestDoneRule.Node(row.id(), row.parentResolutionId(), row.state()));
+		List<UUID> ids = list.stream().map(Task::getId).toList();
+		Map<UUID, Set<UUID>> related = relatedOfAll(ids);
+		Map<UUID, List<TaskAssignee>> active = new HashMap<>();
+		assignees.findByTaskIdInAndRemovedAtIsNullOrderByAssignedAtAscIdAsc(ids)
+				.forEach(a -> active.computeIfAbsent(a.getTaskId(), k -> new ArrayList<>()).add(a));
+
+		// only top-level tasks have subtasks (one level, ST-1)
+		List<UUID> parents = list.stream().filter(t -> t.getParentTaskId() == null).map(Task::getId).toList();
+		Map<UUID, List<Task>> childrenOf = new HashMap<>();
+		if (!parents.isEmpty()) {
+			tasks.findByParentTaskIdIn(parents).stream()
+					.sorted(Comparator.comparing(Task::getIssuedAt, Comparator.nullsLast(Comparator.naturalOrder()))
+							.thenComparing(Task::getId))
+					.forEach(c -> childrenOf.computeIfAbsent(c.getParentTaskId(), k -> new ArrayList<>()).add(c));
 		}
 		Set<UUID> statusIds = new HashSet<>();
 		list.forEach(t -> statusIds.add(t.getStatusId()));
-		Set<UUID> doneStatuses = new HashSet<>();
-		statuses.findByIdIn(statusIds).forEach(s -> {
-			if (s.getCategory() == StatusCategory.DONE) {
-				doneStatuses.add(s.getId());
+		childrenOf.values().forEach(children -> children.forEach(c -> statusIds.add(c.getStatusId())));
+		Map<UUID, StatusCategory> categories = new HashMap<>();
+		statuses.findByIdIn(statusIds).forEach(s -> categories.put(s.getId(), s.getCategory()));
+
+		Map<UUID, TaskView> subtaskViews = new HashMap<>();
+		Map<UUID, List<TaskArtifactService.ArtifactView>> artifactsOf = detail ? artifacts.activeOfAll(ids) : Map.of();
+		if (detail) {
+			List<Task> shown = new ArrayList<>();
+			for (Task t : list) {
+				childrenOf.getOrDefault(t.getId(), List.of()).stream().filter(c -> t.isArchived() || !c.isArchived())
+						.forEach(shown::add);
 			}
-		});
+			views(shown, false).forEach(v -> subtaskViews.put(v.task().getId(), v));
+		}
+
+		List<TaskView> result = new ArrayList<>();
 		for (Task t : list) {
-			result.put(t.getId(), SuggestDoneRule.suggest(states.getOrDefault(t.getId(), List.of()),
-					doneStatuses.contains(t.getStatusId())));
+			List<Task> children = childrenOf.getOrDefault(t.getId(), List.of());
+			SuggestCloseRule.Progress progress = children.isEmpty() ? SuggestCloseRule.Progress.NONE
+					: SuggestCloseRule.progress(categories.get(t.getStatusId()), children.stream()
+							.map(c -> new SuggestCloseRule.Subtask(categories.get(c.getStatusId()), c.isArchived()))
+							.toList());
+			List<TaskView> subtasks = !detail ? null
+					: children.stream().map(c -> subtaskViews.get(c.getId())).filter(Objects::nonNull).toList();
+			result.add(new TaskView(t, related.getOrDefault(t.getId(), Set.of()), detail ? attachmentInfos(t) : null,
+					List.copyOf(active.getOrDefault(t.getId(), List.of())),
+					progress, subtasks, detail ? List.copyOf(artifactsOf.getOrDefault(t.getId(), List.of())) : null));
 		}
 		return result;
 	}
@@ -369,6 +650,28 @@ class TaskService {
 		if (active != ids.size()) {
 			throw new BusinessRuleException("TASK_RELATED_INVALID");
 		}
+	}
+
+	/** True when the new values equal the task's current ones (a no-op edit). */
+	private static boolean unchanged(Task task, String title, Map<String, Object> description, TaskPriority priority,
+			LocalDate deadline, Set<String> labels, List<UUID> attachments, Map<String, Object> values) {
+		return task.getTitle().equals(title) && Objects.equals(task.getDescription(), description)
+				&& task.getPriority() == priority && Objects.equals(task.getDeadline(), deadline)
+				&& task.getLabels().equals(labels) && task.getAttachmentIds().equals(attachments)
+				&& task.getCustomFieldValues().equals(values);
+	}
+
+	private List<String> activeAssigneeIds(UUID taskId) {
+		return ids(assignees.findByTaskIdAndRemovedAtIsNullOrderByAssignedAtAscIdAsc(taskId).stream()
+				.map(TaskAssignee::getUserId).toList());
+	}
+
+	/** Audit state of an assignee change: the active assignee ids and the changed row (null before an addition). */
+	private static Map<String, Object> assigneeSnapshot(List<String> activeIds, Map<String, Object> row) {
+		Map<String, Object> map = new LinkedHashMap<>();
+		map.put("assigneeIds", activeIds);
+		map.put("assignee", row);
+		return map;
 	}
 
 	private static Set<UUID> without(Set<UUID> source, Set<UUID> removed) {
@@ -431,7 +734,7 @@ class TaskService {
 
 	private void publish(TaskEvent.Kind kind, Task task) {
 		events.publishEvent(new TaskEvent(kind, task.getId(), task.getSpaceId(), task.getStatusId(),
-				task.getAuthorId()));
+				task.getAuthorId(), actors.currentActorId(), null, null, null, task.getDeadline()));
 	}
 
 }

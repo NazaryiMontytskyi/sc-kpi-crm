@@ -35,11 +35,14 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get a task (archived ones too) */
+        /**
+         * Get a task (archived ones too) with its active assignees, subtasks and artifacts
+         * @description subtasks lists the non-archived subtasks (every subtask for an archived task) as list items; subtaskCount, openSubtaskCount and suggestClose summarise them (the task is never closed automatically). artifacts lists the active (not removed) artifacts, oldest first.
+         */
         get: operations["get"];
         /**
          * Edit a task (replaces all editable fields)
-         * @description Only the task author or an Admin (403 otherwise). 409 when the task is archived. The relatedTaskIds list is the complete new set of symmetric links.
+         * @description Only the task author or an Admin (403 otherwise). 409 when the task is archived; 409 TASK_VERSION_CONFLICT when expectedVersion is given and differs from the current version. The relatedTaskIds list is the complete new set of symmetric links. An edit that changes nothing is not recorded. A changed deadline of a subtask must not be later than its parent's (422 SUBTASK_DEADLINE_AFTER_PARENT); a changed deadline of a parent must not be earlier than the deadline of a non-archived subtask (422 TASK_DEADLINE_BEFORE_SUBTASKS with conflictingSubtasks: id, title, deadline). An edit keeping the deadline is never rejected for it.
          */
         put: operations["update"];
         post?: never;
@@ -402,14 +405,14 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Tasks (paginated, sortable by createdAt, updatedAt, dueDate, title; default newest first)
-         * @description Archived tasks only with includeArchived=true. Filters: spaceId, statusId, labels (repeat the parameter; a task matches when it has any of them), dueFrom/dueTo (inclusive dates). Resolution filters executorId (executor or co-executor), authorId, resolutionState and view (MY_RESOLUTIONS, ISSUED_BY_ME, OVERDUE, evaluated for the caller) match tasks having a non-archived resolution that satisfies all of them at once.
+         * Tasks (paginated, sortable by createdAt, updatedAt, deadline, title; default newest first)
+         * @description Archived tasks only with includeArchived=true. Filters (all combined): spaceId, statusId, labels (repeat the parameter; a task matches when it has any of them), deadlineFrom/deadlineTo (inclusive dates, compared with the deadline), assignee (an active assignee), creator, overdue=true (deadline before today in Europe/Kyiv, status category not DONE/CANCELED, never archived), parentId (the subtasks of that task) and view (MY_TASKS: I am an active assignee of an open task; ISSUED_BY_ME: I created it and assigned it to someone else; OVERDUE: as overdue=true; evaluated for the caller).
          */
         get: operations["list"];
         put?: never;
         /**
          * Create a task
-         * @description The status must belong to the space (default: its first TODO status); custom field values are validated by type against the space definition (422); attachments are ids of uploaded files; related tasks must exist and not be archived. The caller becomes the author.
+         * @description The status must belong to the space (default: its first TODO status); custom field values are validated by type against the space definition (422); attachments are ids of uploaded files; related tasks must exist and not be archived. The caller becomes the creator and issuedAt is the creation time.
          */
         post: operations["create"];
         delete?: never;
@@ -418,21 +421,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/tasks/{taskId}/resolutions": {
+    "/api/v1/tasks/{id}/subtasks": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Resolutions of a task (paginated, sortable by createdAt, updatedAt, dueDate, state) */
-        get: operations["listByTask"];
+        /**
+         * Subtasks of a task (oldest issue first; one level, few per task, so not paginated)
+         * @description Non-archived subtasks only, unless includeArchived=true. Works for archived tasks. The paginated task list offers the same set with the parentId filter.
+         */
+        get: operations["listSubtasks"];
         put?: never;
         /**
-         * Issue a resolution on a task
-         * @description The caller becomes the author; any executor is allowed (top-down, horizontal or bottom-up). Executor and co-executors must be ACTIVE users (422), the due date must not be in the past (422), 409 when the task is archived. A task may have several resolutions. Starts in NEW.
+         * Add a subtask to a task
+         * @description The subtask lives in the parent's space; the caller becomes its creator. assigneeIds omitted: the subtask is for the caller; an empty list: unassigned; anybody else needs tasks.assign (403 TASK_ASSIGN_FORBIDDEN). Assignees must be active (422 TASK_ASSIGNEE_INACTIVE). A subtask cannot have subtasks (422 SUBTASK_DEPTH_EXCEEDED); its deadline must not be later than the parent's (422 SUBTASK_DEADLINE_AFTER_PARENT; no limit when the parent has none). 409 TASK_ARCHIVED / SPACE_ARCHIVED for an archived parent or space.
          */
-        post: operations["issue"];
+        post: operations["createSubtask"];
         delete?: never;
         options?: never;
         head?: never;
@@ -450,7 +456,7 @@ export interface paths {
         put?: never;
         /**
          * Change the status of a task
-         * @description Same rule as editing: the author or an Admin (403 otherwise). The status must be an active status of the task's space (422).
+         * @description The creator, an active assignee, a holder of tasks.edit.any or an Admin (403 TASK_CONTRIBUTE_FORBIDDEN otherwise). The status must be an active status of the task's space (422). 409 TASK_VERSION_CONFLICT when expectedVersion is given and differs from the current version. Moving to the current status changes nothing.
          */
         post: operations["changeStatus"];
         delete?: never;
@@ -469,10 +475,58 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Restore an archived task
-         * @description 409 while its space is archived.
+         * Restore an archived task and the subtasks archived with it
+         * @description Subtasks archived together with the task are restored too; subtasks archived on their own before stay archived. 409 while its space is archived; 409 TASK_PARENT_ARCHIVED for a subtask whose parent is archived.
          */
         post: operations["restore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tasks/{id}/assignees": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Assignees of a task (oldest first; a task has few, so the list is not paginated)
+         * @description Active assignees only, unless includeRemoved=true (then removed assignments are listed too, with removedAt). Works for archived tasks.
+         */
+        get: operations["list_1"];
+        put?: never;
+        /**
+         * Assign a user to a task
+         * @description Assigning another user needs tasks.assign; assigning oneself needs tasks.assign, tasks.edit.any, or tasks.create as the creator of the task (403 TASK_ASSIGN_FORBIDDEN). The user must be an active account (422 TASK_ASSIGNEE_INACTIVE); a user is an active assignee at most once (409 TASK_ASSIGNEE_DUPLICATE); 409 TASK_ARCHIVED for an archived task.
+         */
+        post: operations["assign_1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tasks/{id}/artifacts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Artifacts of a task (oldest first; a task has few, so the list is not paginated)
+         * @description Active artifacts only, unless includeArchived=true (then removed ones are listed too, with archivedAt). Works for archived tasks.
+         */
+        get: operations["list_2"];
+        put?: never;
+        /**
+         * Attach a file or a link to a task
+         * @description FILE: fileId of an uploaded file (POST /files), no url or title. LINK: url (http or https with a host, at most 2048 characters, surrounding whitespace is stripped) and an optional title. Only the creator, an active assignee, a holder of tasks.edit.any or an Admin (403 TASK_CONTRIBUTE_FORBIDDEN). 422 TASK_ARTIFACT_INVALID (fields do not match the type), TASK_ARTIFACT_FILE_INVALID (file missing or archived), TASK_ARTIFACT_URL_INVALID, TASK_ARTIFACT_URL_TOO_LONG; 409 TASK_ARTIFACT_DUPLICATE (file already attached), 409 TASK_ARCHIVED.
+         */
+        post: operations["add"];
         delete?: never;
         options?: never;
         head?: never;
@@ -488,7 +542,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Archive a task (soft) */
+        /**
+         * Archive a task (soft) and its subtasks
+         * @description Every non-archived subtask is archived with it (same instant and actor), each audited.
+         */
         post: operations["archive"];
         delete?: never;
         options?: never;
@@ -504,7 +561,7 @@ export interface paths {
             cookie?: never;
         };
         /** My saved task filters (paginated, sortable by name, createdAt; default name) */
-        get: operations["list_1"];
+        get: operations["list_3"];
         put?: never;
         /**
          * Save a task filter for myself
@@ -528,7 +585,7 @@ export interface paths {
          * Spaces (paginated, sortable by name, createdAt; default name)
          * @description Archived spaces only with includeArchived=true. Optional filter by orgUnitId.
          */
-        get: operations["list_2"];
+        get: operations["list_4"];
         put?: never;
         /**
          * Create a space
@@ -665,7 +722,7 @@ export interface paths {
         put?: never;
         /**
          * Rebuild the whole search index
-         * @description Reads every active task, resolution, article, member and org unit through the public APIs of the owning modules and replaces the index in one transaction. Audited. Needs settings.manage.
+         * @description Reads every active task, article, member and org unit through the public APIs of the owning modules and replaces the index in one transaction. Audited. Needs settings.manage.
          */
         post: operations["reindex"];
         delete?: never;
@@ -685,7 +742,7 @@ export interface paths {
          * List roles (paginated, by name; the built-in Admin role first)
          * @description includeArchived=true is honoured only for holders of roles.manage.
          */
-        get: operations["list_3"];
+        get: operations["list_5"];
         put?: never;
         /**
          * Create a role
@@ -712,143 +769,6 @@ export interface paths {
          * @description Allowed while assigned: holders lose its permissions. 403 for the Admin role.
          */
         post: operations["archive_2"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/resolutions/{id}/submit": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Executor submits the result (IN_PROGRESS to SUBMITTED)
-         * @description The completion note is mandatory (422). 403 RESOLUTION_NOT_EXECUTOR for anybody else.
-         */
-        post: operations["submit"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/resolutions/{id}/start": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Executor accepts the resolution into work (NEW to IN_PROGRESS)
-         * @description 403 RESOLUTION_NOT_EXECUTOR for anybody else, 422 RESOLUTION_TRANSITION_NOT_ALLOWED.
-         */
-        post: operations["start"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/resolutions/{id}/rework": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Author returns the result for rework (SUBMITTED to REWORK)
-         * @description The comment is mandatory (422). 403 RESOLUTION_NOT_AUTHOR for anybody else.
-         */
-        post: operations["rework"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/resolutions/{id}/resume": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Executor resumes work after rework (REWORK to IN_PROGRESS) */
-        post: operations["resume"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/resolutions/{id}/redirect": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Executor redirects the resolution to a new executor (IN_PROGRESS to REDIRECTED)
-         * @description Creates exactly one child resolution (authored by the caller) and moves this one to REDIRECTED in one transaction. 403 RESOLUTION_NOT_EXECUTOR for anybody but the executor, 422 RESOLUTION_TRANSITION_NOT_ALLOWED unless IN_PROGRESS, 422 RESOLUTION_REDIRECT_TO_SELF, 422 RESOLUTION_REDIRECT_CYCLE for anybody already in the chain, 422 RESOLUTION_EXECUTOR_INVALID for a non-active executor. A due date later than the parent's is accepted; the response then carries the warning RESOLUTION_CHILD_DUE_AFTER_PARENT.
-         */
-        post: operations["redirect"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/resolutions/{id}/cancel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Author cancels the resolution (any non-final state to CANCELED)
-         * @description Non-final resolutions redirected from it are canceled with it, atomically. 403 RESOLUTION_NOT_AUTHOR for anybody else.
-         */
-        post: operations["cancel"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/resolutions/{id}/accept": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Author accepts the result (SUBMITTED to ACCEPTED)
-         * @description 403 RESOLUTION_NOT_AUTHOR for anybody else.
-         */
-        post: operations["accept"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1017,7 +937,7 @@ export interface paths {
          * Add a person to a unit
          * @description 409 when the person already has an active membership in the unit or the unit is archived.
          */
-        post: operations["start_1"];
+        post: operations["start"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1210,7 +1130,7 @@ export interface paths {
          * Member directory (paginated, filterable, sortable by lastName, firstName, joinedAt; default lastName)
          * @description All filters are optional and combined with AND. q: case-insensitive text matched against last/first/middle name and Telegram (a leading @ is ignored; several words must all match). departmentId/divisionId: members with an active membership in the unit or any of its descendants. positionId: current holders. status: ACTIVE (default), ARCHIVED or ALL; ARCHIVED and ALL are honoured only for holders of members.archive, otherwise treated as ACTIVE. includeArchived=true is a deprecated alias of status=ALL. activityLevelId: id of an activity level definition (GET /activity-levels). Ties are broken by id, so paging is stable.
          */
-        get: operations["list_4"];
+        get: operations["list_6"];
         put?: never;
         /**
          * Create an account and profile
@@ -1311,7 +1231,7 @@ export interface paths {
          * List faculties (paginated, sortable by code, nameUk, nameEn; default nameUk)
          * @description Active faculties only. includeArchived=true is honoured only for holders of settings.manage; for everyone else it is ignored.
          */
-        get: operations["list_5"];
+        get: operations["list_7"];
         put?: never;
         /**
          * Create a faculty
@@ -1375,7 +1295,7 @@ export interface paths {
          * Comments of a record (paginated, oldest first)
          * @description Needs the view permission of the target (tasks.view for TASK). Archived comments are hidden. 422 COMMENT_TARGET_UNSUPPORTED while the target type has no implementation.
          */
-        get: operations["list_6"];
+        get: operations["list_8"];
         put?: never;
         /**
          * Add a comment
@@ -1470,7 +1390,7 @@ export interface paths {
          * Articles (paginated, sortable by title, createdAt, updatedAt; default title)
          * @description Optional filters: tag (case-insensitive), parentArticleId. Archived articles only with includeArchived=true. Restricted articles are omitted without kb.restricted.view.
          */
-        get: operations["list_7"];
+        get: operations["list_9"];
         put?: never;
         /**
          * Create an article
@@ -1611,7 +1531,7 @@ export interface paths {
          * List activity level definitions (paginated, default order by sortOrder)
          * @description Active definitions only. includeArchived=true is honoured only for holders of settings.manage. The scale is data (OPEN-Q3): clients must not hardcode codes.
          */
-        get: operations["list_8"];
+        get: operations["list_10"];
         put?: never;
         /**
          * Create a definition
@@ -1724,66 +1644,9 @@ export interface paths {
         };
         /**
          * Search everything the caller may see, grouped by type
-         * @description Matches whole words, word beginnings, parts of words and small typos, in Ukrainian and English. Queries shorter than 2 characters return empty groups. Each group is limited to `limit` hits (default 5, max 20) and reports the total number of matches. A group is empty unless the caller holds the view permission of its type (tasks.view for tasks and resolutions, kb.view for articles, members.view for people, org.view for org units); restricted articles need kb.restricted.view. Archived items are never returned. `types` restricts the search to some groups.
+         * @description Matches whole words, word beginnings, parts of words and small typos, in Ukrainian and English. Queries shorter than 2 characters return empty groups. Each group is limited to `limit` hits (default 5, max 20) and reports the total number of matches. A group is empty unless the caller holds the view permission of its type (tasks.view for tasks, kb.view for articles, members.view for people, org.view for org units); restricted articles need kb.restricted.view. Archived items are never returned. `types` restricts the search to some groups. Tasks also match the full names of their active assignees and the titles of their subtasks.
          */
         get: operations["search"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/resolutions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Resolutions (paginated, sortable by createdAt, updatedAt, dueDate, state; default newest first)
-         * @description Filters: taskId, executorId, authorId, state; mine=true returns those where the caller is the author, the executor or a co-executor.
-         */
-        get: operations["list_9"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/resolutions/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get a resolution with its full history */
-        get: operations["get_10"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/resolutions/{id}/chain": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * The redirect chain of a resolution as a tree rooted at the first resolution
-         * @description Works from any resolution of the chain; the root is returned with nested children.
-         */
-        get: operations["chain"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1857,7 +1720,7 @@ export interface paths {
             cookie?: never;
         };
         /** Get one membership */
-        get: operations["get_11"];
+        get: operations["get_10"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1943,7 +1806,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/members/{id}/resolutions": {
+    "/api/v1/members/{id}/tasks": {
         parameters: {
             query?: never;
             header?: never;
@@ -1951,10 +1814,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Resolutions of a member (paginated, sortable by createdAt, updatedAt, dueDate, state; default earliest due date first)
-         * @description role=EXECUTOR (default) returns those the member executes as executor or co-executor, role=AUTHOR those the member issued. active=true keeps NEW, IN_PROGRESS, SUBMITTED and REWORK; state filters one state. Archived resolutions are excluded. 404 for an unknown member.
+         * Active tasks of a member (paginated; earliest deadline first, no deadline last)
+         * @description Tasks and subtasks the member is an active assignee of whose status is neither in the DONE nor in the CANCELED category; archived tasks are excluded. The order is fixed (sort is not accepted). overdue = deadline before today in Europe/Kyiv. 404 for an unknown member.
          */
-        get: operations["list_10"];
+        get: operations["list_11"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1963,7 +1826,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/members/{id}/resolutions/counts": {
+    "/api/v1/members/{id}/tasks/counts": {
         parameters: {
             query?: never;
             header?: never;
@@ -1971,8 +1834,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Counters of the resolutions a member executes
-         * @description active (NEW, IN_PROGRESS, SUBMITTED, REWORK), overdue (due date passed in Europe/Kyiv, state not ACCEPTED/CANCELED) and accepted; archived resolutions are not counted.
+         * Task counters of a member
+         * @description active (status neither DONE nor CANCELED category), overdue (active, deadline before today in Europe/Kyiv) and done (DONE category) over the non-archived tasks and subtasks the member is an active assignee of. 404 for an unknown member.
          */
         get: operations["counts"];
         put?: never;
@@ -2028,8 +1891,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * My resolutions mini-dashboard
-         * @description Only for the caller: active and overdue resolutions I execute, resolutions I issued that await my acceptance (SUBMITTED), and up to 5 upcoming resolutions I execute (earliest due date first). Counts equal the personal resolution lists. Needs dashboard.view.
+         * My tasks mini-dashboard (My metrics)
+         * @description Only for the caller. tasks: active and overdue tasks I am an active assignee of (subtasks included; archived tasks and DONE/CANCELED status categories excluded; overdue = deadline before today in Europe/Kyiv) and up to 5 of them with the earliest deadlines. Counts equal the "My tasks" quick view. Needs dashboard.view.
          */
         get: operations["myDashboard"];
         put?: never;
@@ -2068,7 +1931,7 @@ export interface paths {
          * Global audit log, newest first (paginated)
          * @description Filters (all optional): actorId, entityId (UUIDs), entityType, action (AuditAction name), from (inclusive) and to (exclusive) as ISO-8601 instant or date (date = start of that UTC day). Invalid values yield 422 INVALID_FILTER.
          */
-        get: operations["list_11"];
+        get: operations["list_12"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2225,11 +2088,53 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tasks/{id}/assignees/{userId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove an assignee from a task (the assignment is kept with removedAt)
+         * @description Same rights as assigning (403 TASK_ASSIGN_FORBIDDEN). 404 when the user is not an active assignee; 409 TASK_ARCHIVED for an archived task.
+         */
+        delete: operations["unassign"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tasks/{id}/artifacts/{artifactId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove an artifact from a task (archived; an uploaded file stays in storage)
+         * @description Same rights as attaching (403 TASK_CONTRIBUTE_FORBIDDEN). 404 when the artifact does not belong to the task or is already removed; 409 TASK_ARCHIVED for an archived task.
+         */
+        delete: operations["remove_1"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         UpdateTaskRequest: {
+            /** Format: int64 */
+            expectedVersion?: number;
             title: string;
             description?: {
                 [key: string]: unknown;
@@ -2237,7 +2142,7 @@ export interface components {
             /** @enum {string} */
             priority?: "LOW" | "NORMAL" | "HIGH" | "URGENT";
             /** Format: date */
-            dueDate?: string;
+            deadline?: string;
             labels?: string[];
             customFieldValues?: {
                 [key: string]: unknown;
@@ -2253,11 +2158,56 @@ export interface components {
             /** Format: int64 */
             size?: number;
         };
+        TaskArtifactResponse: {
+            /** Format: uuid */
+            id?: string;
+            /** Format: uuid */
+            taskId?: string;
+            /** @enum {string} */
+            type?: "FILE" | "LINK";
+            name?: string;
+            /** Format: uuid */
+            fileId?: string;
+            fileAvailable?: boolean;
+            mimeType?: string;
+            /** Format: int64 */
+            size?: number;
+            url?: string;
+            title?: string;
+            /** Format: uuid */
+            addedBy?: string;
+            /** Format: date-time */
+            addedAt?: string;
+            archived?: boolean;
+            /** Format: date-time */
+            archivedAt?: string;
+            /** Format: uuid */
+            archivedBy?: string;
+        };
+        TaskAssigneeResponse: {
+            /** Format: uuid */
+            id?: string;
+            /** Format: uuid */
+            taskId?: string;
+            /** Format: uuid */
+            userId?: string;
+            /** Format: uuid */
+            assignedBy?: string;
+            /** Format: date-time */
+            assignedAt?: string;
+            active?: boolean;
+            /** Format: date-time */
+            removedAt?: string;
+            /** Format: uuid */
+            removedBy?: string;
+        };
         TaskResponse: {
             /** Format: uuid */
             id?: string;
             /** Format: uuid */
             spaceId?: string;
+            /** Format: uuid */
+            parentId?: string;
             title?: string;
             description?: {
                 [key: string]: unknown;
@@ -2267,7 +2217,11 @@ export interface components {
             /** @enum {string} */
             priority?: "LOW" | "NORMAL" | "HIGH" | "URGENT";
             /** Format: date */
-            dueDate?: string;
+            deadline?: string;
+            /** Format: date-time */
+            issuedAt?: string;
+            /** Format: uuid */
+            creatorId?: string;
             labels?: string[];
             customFieldValues?: {
                 [key: string]: unknown;
@@ -2279,11 +2233,61 @@ export interface components {
             archived?: boolean;
             /** Format: date-time */
             archivedAt?: string;
-            suggestDone?: boolean;
+            /** Format: int64 */
+            version?: number;
             /** Format: date-time */
             createdAt?: string;
             /** Format: date-time */
             updatedAt?: string;
+            assignees?: components["schemas"]["TaskAssigneeResponse"][];
+            subtasks?: components["schemas"]["TaskSummaryResponse"][];
+            /** Format: int32 */
+            subtaskCount?: number;
+            /** Format: int32 */
+            openSubtaskCount?: number;
+            suggestClose?: boolean;
+            artifacts?: components["schemas"]["TaskArtifactResponse"][];
+        };
+        TaskSummaryResponse: {
+            /** Format: uuid */
+            id?: string;
+            /** Format: uuid */
+            spaceId?: string;
+            /** Format: uuid */
+            parentId?: string;
+            title?: string;
+            /** Format: uuid */
+            statusId?: string;
+            /** @enum {string} */
+            priority?: "LOW" | "NORMAL" | "HIGH" | "URGENT";
+            /** Format: date */
+            deadline?: string;
+            /** Format: date-time */
+            issuedAt?: string;
+            /** Format: uuid */
+            creatorId?: string;
+            labels?: string[];
+            /** Format: int32 */
+            attachmentCount?: number;
+            /** Format: int32 */
+            relatedCount?: number;
+            /** Format: uuid */
+            authorId?: string;
+            archived?: boolean;
+            /** Format: date-time */
+            archivedAt?: string;
+            /** Format: int64 */
+            version?: number;
+            /** Format: date-time */
+            createdAt?: string;
+            /** Format: date-time */
+            updatedAt?: string;
+            assigneeIds?: string[];
+            /** Format: int32 */
+            subtaskCount?: number;
+            /** Format: int32 */
+            openSubtaskCount?: number;
+            suggestClose?: boolean;
         };
         SaveFilterRequest: {
             name: string;
@@ -2296,17 +2300,16 @@ export interface components {
             statusId?: string;
             labels?: string[];
             /** Format: uuid */
-            executorId?: string;
+            assignee?: string;
             /** Format: uuid */
-            authorId?: string;
+            creator?: string;
+            overdue?: boolean;
             /** @enum {string} */
-            resolutionState?: "NEW" | "IN_PROGRESS" | "SUBMITTED" | "REWORK" | "ACCEPTED" | "REDIRECTED" | "CANCELED";
-            /** @enum {string} */
-            view?: "MY_RESOLUTIONS" | "ISSUED_BY_ME" | "OVERDUE";
+            view?: "MY_TASKS" | "ISSUED_BY_ME" | "OVERDUE";
             /** Format: date */
-            dueFrom?: string;
+            deadlineFrom?: string;
             /** Format: date */
-            dueTo?: string;
+            deadlineTo?: string;
         };
         SavedFilterResponse: {
             /** Format: uuid */
@@ -2591,7 +2594,7 @@ export interface components {
             /** Format: uuid */
             id?: string;
             /** @enum {string} */
-            targetType?: "TASK" | "RESOLUTION";
+            targetType?: "TASK";
             /** Format: uuid */
             targetId?: string;
             /** Format: uuid */
@@ -2696,7 +2699,7 @@ export interface components {
             /** @enum {string} */
             priority?: "LOW" | "NORMAL" | "HIGH" | "URGENT";
             /** Format: date */
-            dueDate?: string;
+            deadline?: string;
             labels?: string[];
             customFieldValues?: {
                 [key: string]: unknown;
@@ -2704,55 +2707,40 @@ export interface components {
             attachmentIds?: string[];
             relatedTaskIds?: string[];
         };
-        IssueResolutionRequest: {
+        CreateSubtaskRequest: {
+            title: string;
+            description?: {
+                [key: string]: unknown;
+            };
             /** Format: uuid */
-            executorId: string;
-            coExecutorIds?: string[];
-            instruction: string;
+            statusId?: string;
+            /** @enum {string} */
+            priority?: "LOW" | "NORMAL" | "HIGH" | "URGENT";
             /** Format: date */
-            dueDate: string;
-        };
-        ResolutionHistoryResponse: {
-            /** Format: uuid */
-            actorId?: string;
-            /** @enum {string} */
-            from?: "NEW" | "IN_PROGRESS" | "SUBMITTED" | "REWORK" | "ACCEPTED" | "REDIRECTED" | "CANCELED";
-            /** @enum {string} */
-            to?: "NEW" | "IN_PROGRESS" | "SUBMITTED" | "REWORK" | "ACCEPTED" | "REDIRECTED" | "CANCELED";
-            comment?: string;
-            /** Format: date-time */
-            at?: string;
-            /** Format: uuid */
-            causedByResolutionId?: string;
-        };
-        ResolutionResponse: {
-            /** Format: uuid */
-            id?: string;
-            /** Format: uuid */
-            taskId?: string;
-            /** Format: uuid */
-            authorId?: string;
-            /** Format: uuid */
-            executorId?: string;
-            coExecutorIds?: string[];
-            instruction?: string;
-            /** Format: date */
-            dueDate?: string;
-            /** Format: uuid */
-            parentResolutionId?: string;
-            /** @enum {string} */
-            state?: "NEW" | "IN_PROGRESS" | "SUBMITTED" | "REWORK" | "ACCEPTED" | "REDIRECTED" | "CANCELED";
-            overdue?: boolean;
-            completionNote?: string;
-            history?: components["schemas"]["ResolutionHistoryResponse"][];
-            /** Format: date-time */
-            createdAt?: string;
-            /** Format: date-time */
-            updatedAt?: string;
+            deadline?: string;
+            labels?: string[];
+            customFieldValues?: {
+                [key: string]: unknown;
+            };
+            assigneeIds?: string[];
         };
         ChangeTaskStatusRequest: {
             /** Format: uuid */
             statusId: string;
+            /** Format: int64 */
+            expectedVersion?: number;
+        };
+        AssignTaskRequest: {
+            /** Format: uuid */
+            userId: string;
+        };
+        AddTaskArtifactRequest: {
+            /** @enum {string} */
+            type: "FILE" | "LINK";
+            /** Format: uuid */
+            fileId?: string;
+            url?: string;
+            title?: string;
         };
         CreateSpaceRequest: {
             name: string;
@@ -2775,34 +2763,11 @@ export interface components {
             /** Format: int32 */
             tasks?: number;
             /** Format: int32 */
-            resolutions?: number;
-            /** Format: int32 */
             articles?: number;
             /** Format: int32 */
             people?: number;
             /** Format: int32 */
             orgUnits?: number;
-        };
-        SubmitResolutionRequest: {
-            completionNote: string;
-        };
-        ReworkResolutionRequest: {
-            comment: string;
-        };
-        RedirectResolutionRequest: {
-            /** Format: uuid */
-            executorId: string;
-            instruction: string;
-            /** Format: date */
-            dueDate: string;
-        };
-        RedirectResolutionResponse: {
-            child?: components["schemas"]["ResolutionResponse"];
-            parent?: components["schemas"]["ResolutionResponse"];
-            warnings?: string[];
-        };
-        CancelResolutionRequest: {
-            comment?: string;
         };
         AppointRequest: {
             /** Format: uuid */
@@ -2892,7 +2857,7 @@ export interface components {
             /** Format: uuid */
             id?: string;
             /** @enum {string} */
-            type?: "RESOLUTION_ISSUED" | "RESOLUTION_REDIRECTED" | "RESOLUTION_SUBMITTED" | "RESOLUTION_ACCEPTED" | "RESOLUTION_REWORK" | "RESOLUTION_CHILD_ACCEPTED" | "RESOLUTION_DUE_SOON" | "RESOLUTION_OVERDUE" | "MENTION" | "POLL_OPENED" | "POLL_CLOSED" | "HANDOVER_STARTED";
+            type?: "RESOLUTION_ISSUED" | "RESOLUTION_REDIRECTED" | "RESOLUTION_SUBMITTED" | "RESOLUTION_ACCEPTED" | "RESOLUTION_REWORK" | "RESOLUTION_CHILD_ACCEPTED" | "RESOLUTION_DUE_SOON" | "RESOLUTION_OVERDUE" | "MENTION" | "POLL_OPENED" | "POLL_CLOSED" | "HANDOVER_STARTED" | "TASK_ASSIGNED" | "TASK_UNASSIGNED" | "TASK_DEADLINE_CHANGED" | "TASK_DUE_SOON" | "TASK_OVERDUE" | "SUBTASK_ADDED" | "TASK_STATUS_CHANGED";
             targetType?: string;
             /** Format: uuid */
             targetId?: string;
@@ -2970,7 +2935,7 @@ export interface components {
         };
         CreateCommentRequest: {
             /** @enum {string} */
-            targetType: "TASK" | "RESOLUTION";
+            targetType: "TASK";
             /** Format: uuid */
             targetId: string;
             body: {
@@ -3039,70 +3004,6 @@ export interface components {
             first?: boolean;
             last?: boolean;
         };
-        TaskSummaryResponse: {
-            /** Format: uuid */
-            id?: string;
-            /** Format: uuid */
-            spaceId?: string;
-            title?: string;
-            /** Format: uuid */
-            statusId?: string;
-            /** @enum {string} */
-            priority?: "LOW" | "NORMAL" | "HIGH" | "URGENT";
-            /** Format: date */
-            dueDate?: string;
-            labels?: string[];
-            /** Format: int32 */
-            attachmentCount?: number;
-            /** Format: int32 */
-            relatedCount?: number;
-            /** Format: uuid */
-            authorId?: string;
-            archived?: boolean;
-            /** Format: date-time */
-            archivedAt?: string;
-            suggestDone?: boolean;
-            /** Format: date-time */
-            createdAt?: string;
-            /** Format: date-time */
-            updatedAt?: string;
-        };
-        PageResponseResolutionSummaryResponse: {
-            content?: components["schemas"]["ResolutionSummaryResponse"][];
-            /** Format: int32 */
-            page?: number;
-            /** Format: int32 */
-            size?: number;
-            /** Format: int64 */
-            totalElements?: number;
-            /** Format: int32 */
-            totalPages?: number;
-            first?: boolean;
-            last?: boolean;
-        };
-        ResolutionSummaryResponse: {
-            /** Format: uuid */
-            id?: string;
-            /** Format: uuid */
-            taskId?: string;
-            /** Format: uuid */
-            authorId?: string;
-            /** Format: uuid */
-            executorId?: string;
-            coExecutorIds?: string[];
-            instruction?: string;
-            /** Format: date */
-            dueDate?: string;
-            /** Format: uuid */
-            parentResolutionId?: string;
-            /** @enum {string} */
-            state?: "NEW" | "IN_PROGRESS" | "SUBMITTED" | "REWORK" | "ACCEPTED" | "REDIRECTED" | "CANCELED";
-            overdue?: boolean;
-            /** Format: date-time */
-            createdAt?: string;
-            /** Format: date-time */
-            updatedAt?: string;
-        };
         PageResponseSavedFilterResponse: {
             content?: components["schemas"]["SavedFilterResponse"][];
             /** Format: int32 */
@@ -3161,7 +3062,6 @@ export interface components {
         SearchResponse: {
             query: string;
             tasks: components["schemas"]["SearchGroup"];
-            resolutions: components["schemas"]["SearchGroup"];
             articles: components["schemas"]["SearchGroup"];
             people: components["schemas"]["SearchGroup"];
             orgUnits: components["schemas"]["SearchGroup"];
@@ -3178,30 +3078,6 @@ export interface components {
             totalPages?: number;
             first?: boolean;
             last?: boolean;
-        };
-        ResolutionChainNode: {
-            /** Format: uuid */
-            id?: string;
-            /** Format: uuid */
-            taskId?: string;
-            /** Format: uuid */
-            authorId?: string;
-            /** Format: uuid */
-            executorId?: string;
-            coExecutorIds?: string[];
-            instruction?: string;
-            /** Format: date */
-            dueDate?: string;
-            /** Format: uuid */
-            parentResolutionId?: string;
-            /** @enum {string} */
-            state?: "NEW" | "IN_PROGRESS" | "SUBMITTED" | "REWORK" | "ACCEPTED" | "REDIRECTED" | "CANCELED";
-            overdue?: boolean;
-            /** Format: date-time */
-            createdAt?: string;
-            /** Format: date-time */
-            updatedAt?: string;
-            children?: components["schemas"]["ResolutionChainNode"][];
         };
         PageResponseAppointmentResponse: {
             content?: components["schemas"]["AppointmentResponse"][];
@@ -3308,30 +3184,24 @@ export interface components {
             first?: boolean;
             last?: boolean;
         };
-        MemberResolutionResponse: {
+        MemberTaskResponse: {
             /** Format: uuid */
-            id?: string;
+            id: string;
             /** Format: uuid */
-            taskId?: string;
-            taskTitle?: string;
+            parentId?: string;
             /** Format: uuid */
-            authorId?: string;
+            spaceId: string;
+            title: string;
             /** Format: uuid */
-            executorId?: string;
-            coExecutorIds?: string[];
-            instruction?: string;
+            statusId: string;
+            statusName: string;
+            statusCategory?: string;
             /** Format: date */
-            dueDate?: string;
-            /** @enum {string} */
-            state?: "NEW" | "IN_PROGRESS" | "SUBMITTED" | "REWORK" | "ACCEPTED" | "REDIRECTED" | "CANCELED";
+            deadline?: string;
             overdue?: boolean;
-            /** Format: date-time */
-            createdAt?: string;
-            /** Format: date-time */
-            updatedAt?: string;
         };
-        PageResponseMemberResolutionResponse: {
-            content?: components["schemas"]["MemberResolutionResponse"][];
+        PageResponseMemberTaskResponse: {
+            content?: components["schemas"]["MemberTaskResponse"][];
             /** Format: int32 */
             page?: number;
             /** Format: int32 */
@@ -3343,13 +3213,13 @@ export interface components {
             first?: boolean;
             last?: boolean;
         };
-        MemberResolutionCountsResponse: {
+        MemberTaskCountsResponse: {
             /** Format: int64 */
             active?: number;
             /** Format: int64 */
             overdue?: number;
             /** Format: int64 */
-            accepted?: number;
+            done?: number;
         };
         PageResponseChangeResponse: {
             content?: components["schemas"]["ChangeResponse"][];
@@ -3378,26 +3248,29 @@ export interface components {
             last?: boolean;
         };
         MyDashboardResponse: {
-            resolutions?: components["schemas"]["MyResolutions"];
+            tasks: components["schemas"]["MyTasks"];
         };
-        MyResolutions: {
+        MyTasks: {
             /** Format: int64 */
             active?: number;
             /** Format: int64 */
             overdue?: number;
-            /** Format: int64 */
-            awaitingAcceptance?: number;
-            upcoming?: components["schemas"]["UpcomingResolution"][];
+            upcoming: components["schemas"]["UpcomingTask"][];
         };
-        UpcomingResolution: {
+        UpcomingTask: {
             /** Format: uuid */
-            resolutionId?: string;
+            taskId: string;
             /** Format: uuid */
-            taskId?: string;
-            taskTitle?: string;
+            parentId?: string;
+            /** Format: uuid */
+            spaceId: string;
+            title: string;
+            /** Format: uuid */
+            statusId: string;
+            statusName: string;
+            statusCategory?: string;
             /** Format: date */
-            dueDate?: string;
-            state?: string;
+            deadline: string;
             overdue?: boolean;
         };
         PageResponseCommentResponse: {
@@ -4326,13 +4199,14 @@ export interface operations {
                 spaceId?: string;
                 statusId?: string;
                 labels?: string[];
-                dueFrom?: string;
-                dueTo?: string;
+                deadlineFrom?: string;
+                deadlineTo?: string;
                 includeArchived?: boolean;
-                executorId?: string;
-                authorId?: string;
-                resolutionState?: "NEW" | "IN_PROGRESS" | "SUBMITTED" | "REWORK" | "ACCEPTED" | "REDIRECTED" | "CANCELED";
-                view?: "MY_RESOLUTIONS" | "ISSUED_BY_ME" | "OVERDUE";
+                assignee?: string;
+                creator?: string;
+                overdue?: boolean;
+                view?: "MY_TASKS" | "ISSUED_BY_ME" | "OVERDUE";
+                parentId?: string;
             };
             header?: never;
             path?: never;
@@ -4375,16 +4249,14 @@ export interface operations {
             };
         };
     };
-    listByTask: {
+    listSubtasks: {
         parameters: {
             query?: {
-                page?: number;
-                size?: number;
-                sort?: string;
+                includeArchived?: boolean;
             };
             header?: never;
             path: {
-                taskId: string;
+                id: string;
             };
             cookie?: never;
         };
@@ -4396,23 +4268,23 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "*/*": components["schemas"]["PageResponseResolutionSummaryResponse"];
+                    "*/*": components["schemas"]["TaskSummaryResponse"][];
                 };
             };
         };
     };
-    issue: {
+    createSubtask: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                taskId: string;
+                id: string;
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["IssueResolutionRequest"];
+                "application/json": components["schemas"]["CreateSubtaskRequest"];
             };
         };
         responses: {
@@ -4422,7 +4294,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "*/*": components["schemas"]["ResolutionResponse"];
+                    "*/*": components["schemas"]["TaskResponse"];
                 };
             };
         };
@@ -4475,6 +4347,106 @@ export interface operations {
             };
         };
     };
+    list_1: {
+        parameters: {
+            query?: {
+                includeRemoved?: boolean;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["TaskAssigneeResponse"][];
+                };
+            };
+        };
+    };
+    assign_1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignTaskRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["TaskAssigneeResponse"];
+                };
+            };
+        };
+    };
+    list_2: {
+        parameters: {
+            query?: {
+                includeArchived?: boolean;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["TaskArtifactResponse"][];
+                };
+            };
+        };
+    };
+    add: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddTaskArtifactRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["TaskArtifactResponse"];
+                };
+            };
+        };
+    };
     archive: {
         parameters: {
             query?: never;
@@ -4497,7 +4469,7 @@ export interface operations {
             };
         };
     };
-    list_1: {
+    list_3: {
         parameters: {
             query?: {
                 page?: number;
@@ -4545,7 +4517,7 @@ export interface operations {
             };
         };
     };
-    list_2: {
+    list_4: {
         parameters: {
             query?: {
                 page?: number;
@@ -4805,7 +4777,7 @@ export interface operations {
             };
         };
     };
-    list_3: {
+    list_5: {
         parameters: {
             query?: {
                 page?: number;
@@ -4872,176 +4844,6 @@ export interface operations {
                 };
                 content: {
                     "*/*": components["schemas"]["RoleResponse"];
-                };
-            };
-        };
-    };
-    submit: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SubmitResolutionRequest"];
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": components["schemas"]["ResolutionResponse"];
-                };
-            };
-        };
-    };
-    start: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": components["schemas"]["ResolutionResponse"];
-                };
-            };
-        };
-    };
-    rework: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ReworkResolutionRequest"];
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": components["schemas"]["ResolutionResponse"];
-                };
-            };
-        };
-    };
-    resume: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": components["schemas"]["ResolutionResponse"];
-                };
-            };
-        };
-    };
-    redirect: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RedirectResolutionRequest"];
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": components["schemas"]["RedirectResolutionResponse"];
-                };
-            };
-        };
-    };
-    cancel: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["CancelResolutionRequest"];
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": components["schemas"]["ResolutionResponse"];
-                };
-            };
-        };
-    };
-    accept: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": components["schemas"]["ResolutionResponse"];
                 };
             };
         };
@@ -5295,7 +5097,7 @@ export interface operations {
             };
         };
     };
-    start_1: {
+    start: {
         parameters: {
             query?: never;
             header?: never;
@@ -5547,7 +5349,7 @@ export interface operations {
             };
         };
     };
-    list_4: {
+    list_6: {
         parameters: {
             query?: {
                 page?: number;
@@ -5723,7 +5525,7 @@ export interface operations {
             };
         };
     };
-    list_5: {
+    list_7: {
         parameters: {
             query?: {
                 page?: number;
@@ -5816,13 +5618,13 @@ export interface operations {
             };
         };
     };
-    list_6: {
+    list_8: {
         parameters: {
             query: {
                 page?: number;
                 size?: number;
                 sort?: string;
-                targetType: "TASK" | "RESOLUTION";
+                targetType: "TASK";
                 targetId: string;
             };
             header?: never;
@@ -5999,7 +5801,7 @@ export interface operations {
             };
         };
     };
-    list_7: {
+    list_9: {
         parameters: {
             query?: {
                 page?: number;
@@ -6195,7 +5997,7 @@ export interface operations {
             };
         };
     };
-    list_8: {
+    list_10: {
         parameters: {
             query?: {
                 page?: number;
@@ -6360,7 +6162,7 @@ export interface operations {
         parameters: {
             query?: {
                 q?: string;
-                types?: ("TASK" | "RESOLUTION" | "ARTICLE" | "PERSON" | "ORG_UNIT")[];
+                types?: ("TASK" | "ARTICLE" | "PERSON" | "ORG_UNIT")[];
                 limit?: number;
             };
             header?: never;
@@ -6376,79 +6178,6 @@ export interface operations {
                 };
                 content: {
                     "*/*": components["schemas"]["SearchResponse"];
-                };
-            };
-        };
-    };
-    list_9: {
-        parameters: {
-            query?: {
-                page?: number;
-                size?: number;
-                sort?: string;
-                taskId?: string;
-                executorId?: string;
-                authorId?: string;
-                state?: "NEW" | "IN_PROGRESS" | "SUBMITTED" | "REWORK" | "ACCEPTED" | "REDIRECTED" | "CANCELED";
-                mine?: boolean;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": components["schemas"]["PageResponseResolutionSummaryResponse"];
-                };
-            };
-        };
-    };
-    get_10: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": components["schemas"]["ResolutionResponse"];
-                };
-            };
-        };
-    };
-    chain: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": components["schemas"]["ResolutionChainNode"];
                 };
             };
         };
@@ -6521,7 +6250,7 @@ export interface operations {
             };
         };
     };
-    get_11: {
+    get_10: {
         parameters: {
             query?: never;
             header?: never;
@@ -6628,15 +6357,12 @@ export interface operations {
             };
         };
     };
-    list_10: {
+    list_11: {
         parameters: {
             query?: {
                 page?: number;
                 size?: number;
                 sort?: string;
-                role?: "EXECUTOR" | "AUTHOR";
-                active?: boolean;
-                state?: "NEW" | "IN_PROGRESS" | "SUBMITTED" | "REWORK" | "ACCEPTED" | "REDIRECTED" | "CANCELED";
             };
             header?: never;
             path: {
@@ -6652,7 +6378,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "*/*": components["schemas"]["PageResponseMemberResolutionResponse"];
+                    "*/*": components["schemas"]["PageResponseMemberTaskResponse"];
                 };
             };
         };
@@ -6674,7 +6400,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "*/*": components["schemas"]["MemberResolutionCountsResponse"];
+                    "*/*": components["schemas"]["MemberTaskCountsResponse"];
                 };
             };
         };
@@ -6785,7 +6511,7 @@ export interface operations {
             };
         };
     };
-    list_11: {
+    list_12: {
         parameters: {
             query?: {
                 page?: number;
@@ -6998,6 +6724,48 @@ export interface operations {
                 content: {
                     "*/*": components["schemas"]["AppointmentResponse"];
                 };
+            };
+        };
+    };
+    unassign: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                userId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    remove_1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                artifactId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

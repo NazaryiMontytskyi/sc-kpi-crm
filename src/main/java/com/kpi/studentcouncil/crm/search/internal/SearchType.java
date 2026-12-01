@@ -6,7 +6,6 @@ import com.kpi.studentcouncil.crm.access.Permission;
 enum SearchType {
 
 	TASK(Permission.TASKS_VIEW),
-	RESOLUTION(Permission.TASKS_VIEW),
 	ARTICLE(Permission.KB_VIEW),
 	PERSON(Permission.MEMBERS_VIEW),
 	ORG_UNIT(Permission.ORG_VIEW);

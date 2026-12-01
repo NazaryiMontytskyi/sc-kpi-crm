@@ -7,7 +7,7 @@
   },
   "servers": [
     {
-      "url": "http://localhost",
+      "url": "http://localhost:8080",
       "description": "Generated server url"
     }
   ],
@@ -108,7 +108,8 @@
         "tags": [
           "Tasks"
         ],
-        "summary": "Get a task (archived ones too)",
+        "summary": "Get a task (archived ones too) with its active assignees, subtasks and artifacts",
+        "description": "subtasks lists the non-archived subtasks (every subtask for an archived task) as list items; subtaskCount, openSubtaskCount and suggestClose summarise them (the task is never closed automatically). artifacts lists the active (not removed) artifacts, oldest first.",
         "operationId": "get",
         "parameters": [
           {
@@ -139,7 +140,7 @@
           "Tasks"
         ],
         "summary": "Edit a task (replaces all editable fields)",
-        "description": "Only the task author or an Admin (403 otherwise). 409 when the task is archived. The relatedTaskIds list is the complete new set of symmetric links.",
+        "description": "Only the task author or an Admin (403 otherwise). 409 when the task is archived; 409 TASK_VERSION_CONFLICT when expectedVersion is given and differs from the current version. The relatedTaskIds list is the complete new set of symmetric links. An edit that changes nothing is not recorded. A changed deadline of a subtask must not be later than its parent's (422 SUBTASK_DEADLINE_AFTER_PARENT); a changed deadline of a parent must not be earlier than the deadline of a non-archived subtask (422 TASK_DEADLINE_BEFORE_SUBTASKS with conflictingSubtasks: id, title, deadline). An edit keeping the deadline is never rejected for it.",
         "operationId": "update",
         "parameters": [
           {
@@ -1233,8 +1234,8 @@
         "tags": [
           "Tasks"
         ],
-        "summary": "Tasks (paginated, sortable by createdAt, updatedAt, dueDate, title; default newest first)",
-        "description": "Archived tasks only with includeArchived=true. Filters: spaceId, statusId, labels (repeat the parameter; a task matches when it has any of them), dueFrom/dueTo (inclusive dates). Resolution filters executorId (executor or co-executor), authorId, resolutionState and view (MY_RESOLUTIONS, ISSUED_BY_ME, OVERDUE, evaluated for the caller) match tasks having a non-archived resolution that satisfies all of them at once.",
+        "summary": "Tasks (paginated, sortable by createdAt, updatedAt, deadline, title; default newest first)",
+        "description": "Archived tasks only with includeArchived=true. Filters (all combined): spaceId, statusId, labels (repeat the parameter; a task matches when it has any of them), deadlineFrom/deadlineTo (inclusive dates, compared with the deadline), assignee (an active assignee), creator, overdue=true (deadline before today in Europe/Kyiv, status category not DONE/CANCELED, never archived), parentId (the subtasks of that task) and view (MY_TASKS: I am an active assignee of an open task; ISSUED_BY_ME: I created it and assigned it to someone else; OVERDUE: as overdue=true; evaluated for the caller).",
         "operationId": "list",
         "parameters": [
           {
@@ -1296,7 +1297,7 @@
             }
           },
           {
-            "name": "dueFrom",
+            "name": "deadlineFrom",
             "in": "query",
             "required": false,
             "schema": {
@@ -1305,7 +1306,7 @@
             }
           },
           {
-            "name": "dueTo",
+            "name": "deadlineTo",
             "in": "query",
             "required": false,
             "schema": {
@@ -1323,7 +1324,7 @@
             }
           },
           {
-            "name": "executorId",
+            "name": "assignee",
             "in": "query",
             "required": false,
             "schema": {
@@ -1332,7 +1333,7 @@
             }
           },
           {
-            "name": "authorId",
+            "name": "creator",
             "in": "query",
             "required": false,
             "schema": {
@@ -1341,20 +1342,12 @@
             }
           },
           {
-            "name": "resolutionState",
+            "name": "overdue",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string",
-              "enum": [
-                "NEW",
-                "IN_PROGRESS",
-                "SUBMITTED",
-                "REWORK",
-                "ACCEPTED",
-                "REDIRECTED",
-                "CANCELED"
-              ]
+              "type": "boolean",
+              "default": false
             }
           },
           {
@@ -1364,10 +1357,19 @@
             "schema": {
               "type": "string",
               "enum": [
-                "MY_RESOLUTIONS",
+                "MY_TASKS",
                 "ISSUED_BY_ME",
                 "OVERDUE"
               ]
+            }
+          },
+          {
+            "name": "parentId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -1389,7 +1391,7 @@
           "Tasks"
         ],
         "summary": "Create a task",
-        "description": "The status must belong to the space (default: its first TODO status); custom field values are validated by type against the space definition (422); attachments are ids of uploaded files; related tasks must exist and not be archived. The caller becomes the author.",
+        "description": "The status must belong to the space (default: its first TODO status); custom field values are validated by type against the space definition (422); attachments are ids of uploaded files; related tasks must exist and not be archived. The caller becomes the creator and issuedAt is the creation time.",
         "operationId": "create",
         "requestBody": {
           "content": {
@@ -1415,16 +1417,17 @@
         }
       }
     },
-    "/api/v1/tasks/{taskId}/resolutions": {
+    "/api/v1/tasks/{id}/subtasks": {
       "get": {
         "tags": [
-          "Resolutions"
+          "Task subtasks"
         ],
-        "summary": "Resolutions of a task (paginated, sortable by createdAt, updatedAt, dueDate, state)",
-        "operationId": "listByTask",
+        "summary": "Subtasks of a task (oldest issue first; one level, few per task, so not paginated)",
+        "description": "Non-archived subtasks only, unless includeArchived=true. Works for archived tasks. The paginated task list offers the same set with the parentId filter.",
+        "operationId": "listSubtasks",
         "parameters": [
           {
-            "name": "taskId",
+            "name": "id",
             "in": "path",
             "required": true,
             "schema": {
@@ -1433,32 +1436,12 @@
             }
           },
           {
-            "name": "page",
+            "name": "includeArchived",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            }
-          },
-          {
-            "name": "size",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int32",
-              "maximum": 100,
-              "minimum": 1
-            }
-          },
-          {
-            "name": "sort",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
+              "type": "boolean",
+              "default": false
             }
           }
         ],
@@ -1468,7 +1451,10 @@
             "content": {
               "*/*": {
                 "schema": {
-                  "$ref": "#/components/schemas/PageResponseResolutionSummaryResponse"
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TaskSummaryResponse"
+                  }
                 }
               }
             }
@@ -1477,14 +1463,14 @@
       },
       "post": {
         "tags": [
-          "Resolutions"
+          "Task subtasks"
         ],
-        "summary": "Issue a resolution on a task",
-        "description": "The caller becomes the author; any executor is allowed (top-down, horizontal or bottom-up). Executor and co-executors must be ACTIVE users (422), the due date must not be in the past (422), 409 when the task is archived. A task may have several resolutions. Starts in NEW.",
-        "operationId": "issue",
+        "summary": "Add a subtask to a task",
+        "description": "The subtask lives in the parent's space; the caller becomes its creator. assigneeIds omitted: the subtask is for the caller; an empty list: unassigned; anybody else needs tasks.assign (403 TASK_ASSIGN_FORBIDDEN). Assignees must be active (422 TASK_ASSIGNEE_INACTIVE). A subtask cannot have subtasks (422 SUBTASK_DEPTH_EXCEEDED); its deadline must not be later than the parent's (422 SUBTASK_DEADLINE_AFTER_PARENT; no limit when the parent has none). 409 TASK_ARCHIVED / SPACE_ARCHIVED for an archived parent or space.",
+        "operationId": "createSubtask",
         "parameters": [
           {
-            "name": "taskId",
+            "name": "id",
             "in": "path",
             "required": true,
             "schema": {
@@ -1497,7 +1483,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/IssueResolutionRequest"
+                "$ref": "#/components/schemas/CreateSubtaskRequest"
               }
             }
           },
@@ -1509,7 +1495,7 @@
             "content": {
               "*/*": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResolutionResponse"
+                  "$ref": "#/components/schemas/TaskResponse"
                 }
               }
             }
@@ -1523,7 +1509,7 @@
           "Tasks"
         ],
         "summary": "Change the status of a task",
-        "description": "Same rule as editing: the author or an Admin (403 otherwise). The status must be an active status of the task's space (422).",
+        "description": "The creator, an active assignee, a holder of tasks.edit.any or an Admin (403 TASK_CONTRIBUTE_FORBIDDEN otherwise). The status must be an active status of the task's space (422). 409 TASK_VERSION_CONFLICT when expectedVersion is given and differs from the current version. Moving to the current status changes nothing.",
         "operationId": "changeStatus",
         "parameters": [
           {
@@ -1565,8 +1551,8 @@
         "tags": [
           "Tasks"
         ],
-        "summary": "Restore an archived task",
-        "description": "409 while its space is archived.",
+        "summary": "Restore an archived task and the subtasks archived with it",
+        "description": "Subtasks archived together with the task are restored too; subtasks archived on their own before stay archived. 409 while its space is archived; 409 TASK_PARENT_ARCHIVED for a subtask whose parent is archived.",
         "operationId": "restore",
         "parameters": [
           {
@@ -1593,12 +1579,185 @@
         }
       }
     },
+    "/api/v1/tasks/{id}/assignees": {
+      "get": {
+        "tags": [
+          "Task assignees"
+        ],
+        "summary": "Assignees of a task (oldest first; a task has few, so the list is not paginated)",
+        "description": "Active assignees only, unless includeRemoved=true (then removed assignments are listed too, with removedAt). Works for archived tasks.",
+        "operationId": "list_1",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "includeRemoved",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "*/*": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TaskAssigneeResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Task assignees"
+        ],
+        "summary": "Assign a user to a task",
+        "description": "Assigning another user needs tasks.assign; assigning oneself needs tasks.assign, tasks.edit.any, or tasks.create as the creator of the task (403 TASK_ASSIGN_FORBIDDEN). The user must be an active account (422 TASK_ASSIGNEE_INACTIVE); a user is an active assignee at most once (409 TASK_ASSIGNEE_DUPLICATE); 409 TASK_ARCHIVED for an archived task.",
+        "operationId": "assign_1",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssignTaskRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskAssigneeResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{id}/artifacts": {
+      "get": {
+        "tags": [
+          "Task artifacts"
+        ],
+        "summary": "Artifacts of a task (oldest first; a task has few, so the list is not paginated)",
+        "description": "Active artifacts only, unless includeArchived=true (then removed ones are listed too, with archivedAt). Works for archived tasks.",
+        "operationId": "list_2",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "includeArchived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "*/*": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TaskArtifactResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Task artifacts"
+        ],
+        "summary": "Attach a file or a link to a task",
+        "description": "FILE: fileId of an uploaded file (POST /files), no url or title. LINK: url (http or https with a host, at most 2048 characters, surrounding whitespace is stripped) and an optional title. Only the creator, an active assignee, a holder of tasks.edit.any or an Admin (403 TASK_CONTRIBUTE_FORBIDDEN). 422 TASK_ARTIFACT_INVALID (fields do not match the type), TASK_ARTIFACT_FILE_INVALID (file missing or archived), TASK_ARTIFACT_URL_INVALID, TASK_ARTIFACT_URL_TOO_LONG; 409 TASK_ARTIFACT_DUPLICATE (file already attached), 409 TASK_ARCHIVED.",
+        "operationId": "add",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddTaskArtifactRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskArtifactResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{id}/archive": {
       "post": {
         "tags": [
           "Tasks"
         ],
-        "summary": "Archive a task (soft)",
+        "summary": "Archive a task (soft) and its subtasks",
+        "description": "Every non-archived subtask is archived with it (same instant and actor), each audited.",
         "operationId": "archive",
         "parameters": [
           {
@@ -1631,7 +1790,7 @@
           "Saved task filters"
         ],
         "summary": "My saved task filters (paginated, sortable by name, createdAt; default name)",
-        "operationId": "list_1",
+        "operationId": "list_3",
         "parameters": [
           {
             "name": "page",
@@ -1714,7 +1873,7 @@
         ],
         "summary": "Spaces (paginated, sortable by name, createdAt; default name)",
         "description": "Archived spaces only with includeArchived=true. Optional filter by orgUnitId.",
-        "operationId": "list_2",
+        "operationId": "list_4",
         "parameters": [
           {
             "name": "page",
@@ -2122,7 +2281,7 @@
           "Search"
         ],
         "summary": "Rebuild the whole search index",
-        "description": "Reads every active task, resolution, article, member and org unit through the public APIs of the owning modules and replaces the index in one transaction. Audited. Needs settings.manage.",
+        "description": "Reads every active task, article, member and org unit through the public APIs of the owning modules and replaces the index in one transaction. Audited. Needs settings.manage.",
         "operationId": "reindex",
         "responses": {
           "200": {
@@ -2145,7 +2304,7 @@
         ],
         "summary": "List roles (paginated, by name; the built-in Admin role first)",
         "description": "includeArchived=true is honoured only for holders of roles.manage.",
-        "operationId": "list_3",
+        "operationId": "list_5",
         "parameters": [
           {
             "name": "page",
@@ -2256,275 +2415,6 @@
               "*/*": {
                 "schema": {
                   "$ref": "#/components/schemas/RoleResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/resolutions/{id}/submit": {
-      "post": {
-        "tags": [
-          "Resolutions"
-        ],
-        "summary": "Executor submits the result (IN_PROGRESS to SUBMITTED)",
-        "description": "The completion note is mandatory (422). 403 RESOLUTION_NOT_EXECUTOR for anybody else.",
-        "operationId": "submit",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SubmitResolutionRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "*/*": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResolutionResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/resolutions/{id}/start": {
-      "post": {
-        "tags": [
-          "Resolutions"
-        ],
-        "summary": "Executor accepts the resolution into work (NEW to IN_PROGRESS)",
-        "description": "403 RESOLUTION_NOT_EXECUTOR for anybody else, 422 RESOLUTION_TRANSITION_NOT_ALLOWED.",
-        "operationId": "start",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "*/*": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResolutionResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/resolutions/{id}/rework": {
-      "post": {
-        "tags": [
-          "Resolutions"
-        ],
-        "summary": "Author returns the result for rework (SUBMITTED to REWORK)",
-        "description": "The comment is mandatory (422). 403 RESOLUTION_NOT_AUTHOR for anybody else.",
-        "operationId": "rework",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReworkResolutionRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "*/*": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResolutionResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/resolutions/{id}/resume": {
-      "post": {
-        "tags": [
-          "Resolutions"
-        ],
-        "summary": "Executor resumes work after rework (REWORK to IN_PROGRESS)",
-        "operationId": "resume",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "*/*": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResolutionResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/resolutions/{id}/redirect": {
-      "post": {
-        "tags": [
-          "Resolutions"
-        ],
-        "summary": "Executor redirects the resolution to a new executor (IN_PROGRESS to REDIRECTED)",
-        "description": "Creates exactly one child resolution (authored by the caller) and moves this one to REDIRECTED in one transaction. 403 RESOLUTION_NOT_EXECUTOR for anybody but the executor, 422 RESOLUTION_TRANSITION_NOT_ALLOWED unless IN_PROGRESS, 422 RESOLUTION_REDIRECT_TO_SELF, 422 RESOLUTION_REDIRECT_CYCLE for anybody already in the chain, 422 RESOLUTION_EXECUTOR_INVALID for a non-active executor. A due date later than the parent's is accepted; the response then carries the warning RESOLUTION_CHILD_DUE_AFTER_PARENT.",
-        "operationId": "redirect",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RedirectResolutionRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "*/*": {
-                "schema": {
-                  "$ref": "#/components/schemas/RedirectResolutionResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/resolutions/{id}/cancel": {
-      "post": {
-        "tags": [
-          "Resolutions"
-        ],
-        "summary": "Author cancels the resolution (any non-final state to CANCELED)",
-        "description": "Non-final resolutions redirected from it are canceled with it, atomically. 403 RESOLUTION_NOT_AUTHOR for anybody else.",
-        "operationId": "cancel",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CancelResolutionRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "*/*": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResolutionResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/resolutions/{id}/accept": {
-      "post": {
-        "tags": [
-          "Resolutions"
-        ],
-        "summary": "Author accepts the result (SUBMITTED to ACCEPTED)",
-        "description": "403 RESOLUTION_NOT_AUTHOR for anybody else.",
-        "operationId": "accept",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "*/*": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResolutionResponse"
                 }
               }
             }
@@ -3005,7 +2895,7 @@
         ],
         "summary": "Add a person to a unit",
         "description": "409 when the person already has an active membership in the unit or the unit is archived.",
-        "operationId": "start_1",
+        "operationId": "start",
         "parameters": [
           {
             "name": "id",
@@ -3372,7 +3262,7 @@
         ],
         "summary": "Member directory (paginated, filterable, sortable by lastName, firstName, joinedAt; default lastName)",
         "description": "All filters are optional and combined with AND. q: case-insensitive text matched against last/first/middle name and Telegram (a leading @ is ignored; several words must all match). departmentId/divisionId: members with an active membership in the unit or any of its descendants. positionId: current holders. status: ACTIVE (default), ARCHIVED or ALL; ARCHIVED and ALL are honoured only for holders of members.archive, otherwise treated as ACTIVE. includeArchived=true is a deprecated alias of status=ALL. activityLevelId: id of an activity level definition (GET /activity-levels). Ties are broken by id, so paging is stable.",
-        "operationId": "list_4",
+        "operationId": "list_6",
         "parameters": [
           {
             "name": "page",
@@ -3698,7 +3588,7 @@
         ],
         "summary": "List faculties (paginated, sortable by code, nameUk, nameEn; default nameUk)",
         "description": "Active faculties only. includeArchived=true is honoured only for holders of settings.manage; for everyone else it is ignored.",
-        "operationId": "list_5",
+        "operationId": "list_7",
         "parameters": [
           {
             "name": "page",
@@ -3856,7 +3746,7 @@
         ],
         "summary": "Comments of a record (paginated, oldest first)",
         "description": "Needs the view permission of the target (tasks.view for TASK). Archived comments are hidden. 422 COMMENT_TARGET_UNSUPPORTED while the target type has no implementation.",
-        "operationId": "list_6",
+        "operationId": "list_8",
         "parameters": [
           {
             "name": "page",
@@ -3894,8 +3784,7 @@
             "schema": {
               "type": "string",
               "enum": [
-                "TASK",
-                "RESOLUTION"
+                "TASK"
               ]
             }
           },
@@ -4119,7 +4008,7 @@
         ],
         "summary": "Articles (paginated, sortable by title, createdAt, updatedAt; default title)",
         "description": "Optional filters: tag (case-insensitive), parentArticleId. Archived articles only with includeArchived=true. Restricted articles are omitted without kb.restricted.view.",
-        "operationId": "list_7",
+        "operationId": "list_9",
         "parameters": [
           {
             "name": "page",
@@ -4462,7 +4351,7 @@
         ],
         "summary": "List activity level definitions (paginated, default order by sortOrder)",
         "description": "Active definitions only. includeArchived=true is honoured only for holders of settings.manage. The scale is data (OPEN-Q3): clients must not hardcode codes.",
-        "operationId": "list_8",
+        "operationId": "list_10",
         "parameters": [
           {
             "name": "page",
@@ -4717,7 +4606,7 @@
           "Search"
         ],
         "summary": "Search everything the caller may see, grouped by type",
-        "description": "Matches whole words, word beginnings, parts of words and small typos, in Ukrainian and English. Queries shorter than 2 characters return empty groups. Each group is limited to `limit` hits (default 5, max 20) and reports the total number of matches. A group is empty unless the caller holds the view permission of its type (tasks.view for tasks and resolutions, kb.view for articles, members.view for people, org.view for org units); restricted articles need kb.restricted.view. Archived items are never returned. `types` restricts the search to some groups.",
+        "description": "Matches whole words, word beginnings, parts of words and small typos, in Ukrainian and English. Queries shorter than 2 characters return empty groups. Each group is limited to `limit` hits (default 5, max 20) and reports the total number of matches. A group is empty unless the caller holds the view permission of its type (tasks.view for tasks, kb.view for articles, members.view for people, org.view for org units); restricted articles need kb.restricted.view. Archived items are never returned. `types` restricts the search to some groups. Tasks also match the full names of their active assignees and the titles of their subtasks.",
         "operationId": "search",
         "parameters": [
           {
@@ -4739,7 +4628,6 @@
                 "type": "string",
                 "enum": [
                   "TASK",
-                  "RESOLUTION",
                   "ARTICLE",
                   "PERSON",
                   "ORG_UNIT"
@@ -4765,177 +4653,6 @@
               "*/*": {
                 "schema": {
                   "$ref": "#/components/schemas/SearchResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/resolutions": {
-      "get": {
-        "tags": [
-          "Resolutions"
-        ],
-        "summary": "Resolutions (paginated, sortable by createdAt, updatedAt, dueDate, state; default newest first)",
-        "description": "Filters: taskId, executorId, authorId, state; mine=true returns those where the caller is the author, the executor or a co-executor.",
-        "operationId": "list_9",
-        "parameters": [
-          {
-            "name": "page",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            }
-          },
-          {
-            "name": "size",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int32",
-              "maximum": 100,
-              "minimum": 1
-            }
-          },
-          {
-            "name": "sort",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "taskId",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          },
-          {
-            "name": "executorId",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          },
-          {
-            "name": "authorId",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          },
-          {
-            "name": "state",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "enum": [
-                "NEW",
-                "IN_PROGRESS",
-                "SUBMITTED",
-                "REWORK",
-                "ACCEPTED",
-                "REDIRECTED",
-                "CANCELED"
-              ]
-            }
-          },
-          {
-            "name": "mine",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "*/*": {
-                "schema": {
-                  "$ref": "#/components/schemas/PageResponseResolutionSummaryResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/resolutions/{id}": {
-      "get": {
-        "tags": [
-          "Resolutions"
-        ],
-        "summary": "Get a resolution with its full history",
-        "operationId": "get_10",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "*/*": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResolutionResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/resolutions/{id}/chain": {
-      "get": {
-        "tags": [
-          "Resolutions"
-        ],
-        "summary": "The redirect chain of a resolution as a tree rooted at the first resolution",
-        "description": "Works from any resolution of the chain; the root is returned with nested children.",
-        "operationId": "chain",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "*/*": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResolutionChainNode"
                 }
               }
             }
@@ -5080,7 +4797,7 @@
           "Org memberships"
         ],
         "summary": "Get one membership",
-        "operationId": "get_11",
+        "operationId": "get_10",
         "parameters": [
           {
             "name": "id",
@@ -5236,14 +4953,14 @@
         }
       }
     },
-    "/api/v1/members/{id}/resolutions": {
+    "/api/v1/members/{id}/tasks": {
       "get": {
         "tags": [
-          "Resolutions"
+          "Members"
         ],
-        "summary": "Resolutions of a member (paginated, sortable by createdAt, updatedAt, dueDate, state; default earliest due date first)",
-        "description": "role=EXECUTOR (default) returns those the member executes as executor or co-executor, role=AUTHOR those the member issued. active=true keeps NEW, IN_PROGRESS, SUBMITTED and REWORK; state filters one state. Archived resolutions are excluded. 404 for an unknown member.",
-        "operationId": "list_10",
+        "summary": "Active tasks of a member (paginated; earliest deadline first, no deadline last)",
+        "description": "Tasks and subtasks the member is an active assignee of whose status is neither in the DONE nor in the CANCELED category; archived tasks are excluded. The order is fixed (sort is not accepted). overdue = deadline before today in Europe/Kyiv. 404 for an unknown member.",
+        "operationId": "list_11",
         "parameters": [
           {
             "name": "id",
@@ -5282,45 +4999,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "role",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "EXECUTOR",
-              "enum": [
-                "EXECUTOR",
-                "AUTHOR"
-              ]
-            }
-          },
-          {
-            "name": "active",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false
-            }
-          },
-          {
-            "name": "state",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "enum": [
-                "NEW",
-                "IN_PROGRESS",
-                "SUBMITTED",
-                "REWORK",
-                "ACCEPTED",
-                "REDIRECTED",
-                "CANCELED"
-              ]
-            }
           }
         ],
         "responses": {
@@ -5329,7 +5007,7 @@
             "content": {
               "*/*": {
                 "schema": {
-                  "$ref": "#/components/schemas/PageResponseMemberResolutionResponse"
+                  "$ref": "#/components/schemas/PageResponseMemberTaskResponse"
                 }
               }
             }
@@ -5337,13 +5015,13 @@
         }
       }
     },
-    "/api/v1/members/{id}/resolutions/counts": {
+    "/api/v1/members/{id}/tasks/counts": {
       "get": {
         "tags": [
-          "Resolutions"
+          "Members"
         ],
-        "summary": "Counters of the resolutions a member executes",
-        "description": "active (NEW, IN_PROGRESS, SUBMITTED, REWORK), overdue (due date passed in Europe/Kyiv, state not ACCEPTED/CANCELED) and accepted; archived resolutions are not counted.",
+        "summary": "Task counters of a member",
+        "description": "active (status neither DONE nor CANCELED category), overdue (active, deadline before today in Europe/Kyiv) and done (DONE category) over the non-archived tasks and subtasks the member is an active assignee of. 404 for an unknown member.",
         "operationId": "counts",
         "parameters": [
           {
@@ -5362,7 +5040,7 @@
             "content": {
               "*/*": {
                 "schema": {
-                  "$ref": "#/components/schemas/MemberResolutionCountsResponse"
+                  "$ref": "#/components/schemas/MemberTaskCountsResponse"
                 }
               }
             }
@@ -5480,8 +5158,8 @@
         "tags": [
           "Dashboard"
         ],
-        "summary": "My resolutions mini-dashboard",
-        "description": "Only for the caller: active and overdue resolutions I execute, resolutions I issued that await my acceptance (SUBMITTED), and up to 5 upcoming resolutions I execute (earliest due date first). Counts equal the personal resolution lists. Needs dashboard.view.",
+        "summary": "My tasks mini-dashboard (My metrics)",
+        "description": "Only for the caller. tasks: active and overdue tasks I am an active assignee of (subtasks included; archived tasks and DONE/CANCELED status categories excluded; overdue = deadline before today in Europe/Kyiv) and up to 5 of them with the earliest deadlines. Counts equal the \"My tasks\" quick view. Needs dashboard.view.",
         "operationId": "myDashboard",
         "responses": {
           "200": {
@@ -5535,7 +5213,7 @@
         ],
         "summary": "Global audit log, newest first (paginated)",
         "description": "Filters (all optional): actorId, entityId (UUIDs), entityType, action (AuditAction name), from (inclusive) and to (exclusive) as ISO-8601 instant or date (date = start of that UTC day). Invalid values yield 422 INVALID_FILTER.",
-        "operationId": "list_11",
+        "operationId": "list_12",
         "parameters": [
           {
             "name": "page",
@@ -5988,6 +5666,76 @@
           }
         }
       }
+    },
+    "/api/v1/tasks/{id}/assignees/{userId}": {
+      "delete": {
+        "tags": [
+          "Task assignees"
+        ],
+        "summary": "Remove an assignee from a task (the assignment is kept with removedAt)",
+        "description": "Same rights as assigning (403 TASK_ASSIGN_FORBIDDEN). 404 when the user is not an active assignee; 409 TASK_ARCHIVED for an archived task.",
+        "operationId": "unassign",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{id}/artifacts/{artifactId}": {
+      "delete": {
+        "tags": [
+          "Task artifacts"
+        ],
+        "summary": "Remove an artifact from a task (archived; an uploaded file stays in storage)",
+        "description": "Same rights as attaching (403 TASK_CONTRIBUTE_FORBIDDEN). 404 when the artifact does not belong to the task or is already removed; 409 TASK_ARCHIVED for an archived task.",
+        "operationId": "remove_1",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "artifactId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -5995,6 +5743,11 @@
       "UpdateTaskRequest": {
         "type": "object",
         "properties": {
+          "expectedVersion": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "title": {
             "type": "string",
             "maxLength": 300,
@@ -6013,7 +5766,7 @@
               "URGENT"
             ]
           },
-          "dueDate": {
+          "deadline": {
             "type": "string",
             "format": "date"
           },
@@ -6065,6 +5818,104 @@
           }
         }
       },
+      "TaskArtifactResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "taskId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "FILE",
+              "LINK"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "fileId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "fileAvailable": {
+            "type": "boolean"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "url": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "addedBy": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "addedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "archivedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "archivedBy": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "TaskAssigneeResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "taskId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "userId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "assignedBy": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "assignedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "removedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "removedBy": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "TaskResponse": {
         "type": "object",
         "properties": {
@@ -6073,6 +5924,10 @@
             "format": "uuid"
           },
           "spaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "parentId": {
             "type": "string",
             "format": "uuid"
           },
@@ -6096,9 +5951,17 @@
               "URGENT"
             ]
           },
-          "dueDate": {
+          "deadline": {
             "type": "string",
             "format": "date"
+          },
+          "issuedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "creatorId": {
+            "type": "string",
+            "format": "uuid"
           },
           "labels": {
             "type": "array",
@@ -6134,8 +5997,9 @@
             "type": "string",
             "format": "date-time"
           },
-          "suggestDone": {
-            "type": "boolean"
+          "version": {
+            "type": "integer",
+            "format": "int64"
           },
           "createdAt": {
             "type": "string",
@@ -6144,6 +6008,135 @@
           "updatedAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "assignees": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskAssigneeResponse"
+            }
+          },
+          "subtasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskSummaryResponse"
+            }
+          },
+          "subtaskCount": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "openSubtaskCount": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "suggestClose": {
+            "type": "boolean"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskArtifactResponse"
+            }
+          }
+        }
+      },
+      "TaskSummaryResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "spaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "parentId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "statusId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "LOW",
+              "NORMAL",
+              "HIGH",
+              "URGENT"
+            ]
+          },
+          "deadline": {
+            "type": "string",
+            "format": "date"
+          },
+          "issuedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "creatorId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "attachmentCount": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "relatedCount": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "authorId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "archivedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "assigneeIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "subtaskCount": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "openSubtaskCount": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "suggestClose": {
+            "type": "boolean"
           }
         }
       },
@@ -6181,39 +6174,30 @@
               "type": "string"
             }
           },
-          "executorId": {
+          "assignee": {
             "type": "string",
             "format": "uuid"
           },
-          "authorId": {
+          "creator": {
             "type": "string",
             "format": "uuid"
           },
-          "resolutionState": {
-            "type": "string",
-            "enum": [
-              "NEW",
-              "IN_PROGRESS",
-              "SUBMITTED",
-              "REWORK",
-              "ACCEPTED",
-              "REDIRECTED",
-              "CANCELED"
-            ]
+          "overdue": {
+            "type": "boolean"
           },
           "view": {
             "type": "string",
             "enum": [
-              "MY_RESOLUTIONS",
+              "MY_TASKS",
               "ISSUED_BY_ME",
               "OVERDUE"
             ]
           },
-          "dueFrom": {
+          "deadlineFrom": {
             "type": "string",
             "format": "date"
           },
-          "dueTo": {
+          "deadlineTo": {
             "type": "string",
             "format": "date"
           }
@@ -7082,8 +7066,7 @@
           "targetType": {
             "type": "string",
             "enum": [
-              "TASK",
-              "RESOLUTION"
+              "TASK"
             ]
           },
           "targetId": {
@@ -7376,7 +7359,7 @@
               "URGENT"
             ]
           },
-          "dueDate": {
+          "deadline": {
             "type": "string",
             "format": "date"
           },
@@ -7410,150 +7393,58 @@
           "title"
         ]
       },
-      "IssueResolutionRequest": {
+      "CreateSubtaskRequest": {
         "type": "object",
         "properties": {
-          "executorId": {
+          "title": {
+            "type": "string",
+            "maxLength": 300,
+            "minLength": 0
+          },
+          "description": {
+            "type": "object",
+            "additionalProperties": {}
+          },
+          "statusId": {
             "type": "string",
             "format": "uuid"
           },
-          "coExecutorIds": {
+          "priority": {
+            "type": "string",
+            "enum": [
+              "LOW",
+              "NORMAL",
+              "HIGH",
+              "URGENT"
+            ]
+          },
+          "deadline": {
+            "type": "string",
+            "format": "date"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "customFieldValues": {
+            "type": "object",
+            "additionalProperties": {}
+          },
+          "assigneeIds": {
             "type": "array",
             "items": {
               "type": "string",
               "format": "uuid"
-            }
-          },
-          "instruction": {
-            "type": "string",
-            "maxLength": 5000,
-            "minLength": 0
-          },
-          "dueDate": {
-            "type": "string",
-            "format": "date"
+            },
+            "maxItems": 20,
+            "minItems": 0
           }
         },
         "required": [
-          "dueDate",
-          "executorId",
-          "instruction"
+          "title"
         ]
-      },
-      "ResolutionHistoryResponse": {
-        "type": "object",
-        "properties": {
-          "actorId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "from": {
-            "type": "string",
-            "enum": [
-              "NEW",
-              "IN_PROGRESS",
-              "SUBMITTED",
-              "REWORK",
-              "ACCEPTED",
-              "REDIRECTED",
-              "CANCELED"
-            ]
-          },
-          "to": {
-            "type": "string",
-            "enum": [
-              "NEW",
-              "IN_PROGRESS",
-              "SUBMITTED",
-              "REWORK",
-              "ACCEPTED",
-              "REDIRECTED",
-              "CANCELED"
-            ]
-          },
-          "comment": {
-            "type": "string"
-          },
-          "at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "causedByResolutionId": {
-            "type": "string",
-            "format": "uuid"
-          }
-        }
-      },
-      "ResolutionResponse": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "taskId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "authorId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "executorId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "coExecutorIds": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "format": "uuid"
-            }
-          },
-          "instruction": {
-            "type": "string"
-          },
-          "dueDate": {
-            "type": "string",
-            "format": "date"
-          },
-          "parentResolutionId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "NEW",
-              "IN_PROGRESS",
-              "SUBMITTED",
-              "REWORK",
-              "ACCEPTED",
-              "REDIRECTED",
-              "CANCELED"
-            ]
-          },
-          "overdue": {
-            "type": "boolean"
-          },
-          "completionNote": {
-            "type": "string"
-          },
-          "history": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ResolutionHistoryResponse"
-            }
-          },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "updatedAt": {
-            "type": "string",
-            "format": "date-time"
-          }
-        }
       },
       "ChangeTaskStatusRequest": {
         "type": "object",
@@ -7561,10 +7452,54 @@
           "statusId": {
             "type": "string",
             "format": "uuid"
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         },
         "required": [
           "statusId"
+        ]
+      },
+      "AssignTaskRequest": {
+        "type": "object",
+        "properties": {
+          "userId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "userId"
+        ]
+      },
+      "AddTaskArtifactRequest": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "FILE",
+              "LINK"
+            ]
+          },
+          "fileId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "url": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 300,
+            "minLength": 0
+          }
+        },
+        "required": [
+          "type"
         ]
       },
       "CreateSpaceRequest": {
@@ -7636,10 +7571,6 @@
             "type": "integer",
             "format": "int32"
           },
-          "resolutions": {
-            "type": "integer",
-            "format": "int32"
-          },
           "articles": {
             "type": "integer",
             "format": "int32"
@@ -7651,82 +7582,6 @@
           "orgUnits": {
             "type": "integer",
             "format": "int32"
-          }
-        }
-      },
-      "SubmitResolutionRequest": {
-        "type": "object",
-        "properties": {
-          "completionNote": {
-            "type": "string",
-            "maxLength": 5000,
-            "minLength": 0
-          }
-        },
-        "required": [
-          "completionNote"
-        ]
-      },
-      "ReworkResolutionRequest": {
-        "type": "object",
-        "properties": {
-          "comment": {
-            "type": "string",
-            "maxLength": 5000,
-            "minLength": 0
-          }
-        },
-        "required": [
-          "comment"
-        ]
-      },
-      "RedirectResolutionRequest": {
-        "type": "object",
-        "properties": {
-          "executorId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "instruction": {
-            "type": "string",
-            "maxLength": 5000,
-            "minLength": 0
-          },
-          "dueDate": {
-            "type": "string",
-            "format": "date"
-          }
-        },
-        "required": [
-          "dueDate",
-          "executorId",
-          "instruction"
-        ]
-      },
-      "RedirectResolutionResponse": {
-        "type": "object",
-        "properties": {
-          "child": {
-            "$ref": "#/components/schemas/ResolutionResponse"
-          },
-          "parent": {
-            "$ref": "#/components/schemas/ResolutionResponse"
-          },
-          "warnings": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "CancelResolutionRequest": {
-        "type": "object",
-        "properties": {
-          "comment": {
-            "type": "string",
-            "maxLength": 5000,
-            "minLength": 0
           }
         }
       },
@@ -7986,7 +7841,14 @@
               "MENTION",
               "POLL_OPENED",
               "POLL_CLOSED",
-              "HANDOVER_STARTED"
+              "HANDOVER_STARTED",
+              "TASK_ASSIGNED",
+              "TASK_UNASSIGNED",
+              "TASK_DEADLINE_CHANGED",
+              "TASK_DUE_SOON",
+              "TASK_OVERDUE",
+              "SUBTASK_ADDED",
+              "TASK_STATUS_CHANGED"
             ]
           },
           "targetType": {
@@ -8185,8 +8047,7 @@
           "targetType": {
             "type": "string",
             "enum": [
-              "TASK",
-              "RESOLUTION"
+              "TASK"
             ]
           },
           "targetId": {
@@ -8406,170 +8267,6 @@
           }
         }
       },
-      "TaskSummaryResponse": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "spaceId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "title": {
-            "type": "string"
-          },
-          "statusId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "priority": {
-            "type": "string",
-            "enum": [
-              "LOW",
-              "NORMAL",
-              "HIGH",
-              "URGENT"
-            ]
-          },
-          "dueDate": {
-            "type": "string",
-            "format": "date"
-          },
-          "labels": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "attachmentCount": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "relatedCount": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "authorId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "archived": {
-            "type": "boolean"
-          },
-          "archivedAt": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "suggestDone": {
-            "type": "boolean"
-          },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "updatedAt": {
-            "type": "string",
-            "format": "date-time"
-          }
-        }
-      },
-      "PageResponseResolutionSummaryResponse": {
-        "type": "object",
-        "properties": {
-          "content": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ResolutionSummaryResponse"
-            }
-          },
-          "page": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "size": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "totalElements": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "totalPages": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "first": {
-            "type": "boolean"
-          },
-          "last": {
-            "type": "boolean"
-          }
-        }
-      },
-      "ResolutionSummaryResponse": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "taskId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "authorId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "executorId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "coExecutorIds": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "format": "uuid"
-            }
-          },
-          "instruction": {
-            "type": "string"
-          },
-          "dueDate": {
-            "type": "string",
-            "format": "date"
-          },
-          "parentResolutionId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "NEW",
-              "IN_PROGRESS",
-              "SUBMITTED",
-              "REWORK",
-              "ACCEPTED",
-              "REDIRECTED",
-              "CANCELED"
-            ]
-          },
-          "overdue": {
-            "type": "boolean"
-          },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "updatedAt": {
-            "type": "string",
-            "format": "date-time"
-          }
-        }
-      },
       "PageResponseSavedFilterResponse": {
         "type": "object",
         "properties": {
@@ -8724,9 +8421,6 @@
           "tasks": {
             "$ref": "#/components/schemas/SearchGroup"
           },
-          "resolutions": {
-            "$ref": "#/components/schemas/SearchGroup"
-          },
           "articles": {
             "$ref": "#/components/schemas/SearchGroup"
           },
@@ -8742,7 +8436,6 @@
           "orgUnits",
           "people",
           "query",
-          "resolutions",
           "tasks"
         ]
       },
@@ -8776,74 +8469,6 @@
           },
           "last": {
             "type": "boolean"
-          }
-        }
-      },
-      "ResolutionChainNode": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "taskId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "authorId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "executorId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "coExecutorIds": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "format": "uuid"
-            }
-          },
-          "instruction": {
-            "type": "string"
-          },
-          "dueDate": {
-            "type": "string",
-            "format": "date"
-          },
-          "parentResolutionId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "NEW",
-              "IN_PROGRESS",
-              "SUBMITTED",
-              "REWORK",
-              "ACCEPTED",
-              "REDIRECTED",
-              "CANCELED"
-            ]
-          },
-          "overdue": {
-            "type": "boolean"
-          },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "updatedAt": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "children": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ResolutionChainNode"
-            }
           }
         }
       },
@@ -9124,74 +8749,57 @@
           }
         }
       },
-      "MemberResolutionResponse": {
+      "MemberTaskResponse": {
         "type": "object",
         "properties": {
           "id": {
             "type": "string",
             "format": "uuid"
           },
-          "taskId": {
+          "parentId": {
             "type": "string",
             "format": "uuid"
           },
-          "taskTitle": {
+          "spaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
             "type": "string"
           },
-          "authorId": {
+          "statusId": {
             "type": "string",
             "format": "uuid"
           },
-          "executorId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "coExecutorIds": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "format": "uuid"
-            }
-          },
-          "instruction": {
+          "statusName": {
             "type": "string"
           },
-          "dueDate": {
+          "statusCategory": {
+            "type": "string"
+          },
+          "deadline": {
             "type": "string",
             "format": "date"
           },
-          "state": {
-            "type": "string",
-            "enum": [
-              "NEW",
-              "IN_PROGRESS",
-              "SUBMITTED",
-              "REWORK",
-              "ACCEPTED",
-              "REDIRECTED",
-              "CANCELED"
-            ]
-          },
           "overdue": {
             "type": "boolean"
-          },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "updatedAt": {
-            "type": "string",
-            "format": "date-time"
           }
-        }
+        },
+        "required": [
+          "id",
+          "spaceId",
+          "statusId",
+          "statusName",
+          "title"
+        ]
       },
-      "PageResponseMemberResolutionResponse": {
+      "PageResponseMemberTaskResponse": {
         "type": "object",
         "properties": {
           "content": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/MemberResolutionResponse"
+              "$ref": "#/components/schemas/MemberTaskResponse"
             }
           },
           "page": {
@@ -9218,7 +8826,7 @@
           }
         }
       },
-      "MemberResolutionCountsResponse": {
+      "MemberTaskCountsResponse": {
         "type": "object",
         "properties": {
           "active": {
@@ -9229,7 +8837,7 @@
             "type": "integer",
             "format": "int64"
           },
-          "accepted": {
+          "done": {
             "type": "integer",
             "format": "int64"
           }
@@ -9304,12 +8912,15 @@
       "MyDashboardResponse": {
         "type": "object",
         "properties": {
-          "resolutions": {
-            "$ref": "#/components/schemas/MyResolutions"
+          "tasks": {
+            "$ref": "#/components/schemas/MyTasks"
           }
-        }
+        },
+        "required": [
+          "tasks"
+        ]
       },
-      "MyResolutions": {
+      "MyTasks": {
         "type": "object",
         "properties": {
           "active": {
@@ -9320,43 +8931,61 @@
             "type": "integer",
             "format": "int64"
           },
-          "awaitingAcceptance": {
-            "type": "integer",
-            "format": "int64"
-          },
           "upcoming": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/UpcomingResolution"
+              "$ref": "#/components/schemas/UpcomingTask"
             }
           }
-        }
+        },
+        "required": [
+          "upcoming"
+        ]
       },
-      "UpcomingResolution": {
+      "UpcomingTask": {
         "type": "object",
         "properties": {
-          "resolutionId": {
-            "type": "string",
-            "format": "uuid"
-          },
           "taskId": {
             "type": "string",
             "format": "uuid"
           },
-          "taskTitle": {
+          "parentId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "spaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
             "type": "string"
           },
-          "dueDate": {
+          "statusId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "statusName": {
+            "type": "string"
+          },
+          "statusCategory": {
+            "type": "string"
+          },
+          "deadline": {
             "type": "string",
             "format": "date"
-          },
-          "state": {
-            "type": "string"
           },
           "overdue": {
             "type": "boolean"
           }
-        }
+        },
+        "required": [
+          "deadline",
+          "spaceId",
+          "statusId",
+          "statusName",
+          "taskId",
+          "title"
+        ]
       },
       "PageResponseCommentResponse": {
         "type": "object",

@@ -9,65 +9,55 @@ import java.util.UUID;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
-import com.kpi.studentcouncil.crm.tasks.ResolutionText;
 import com.kpi.studentcouncil.crm.tasks.TaskText;
 import com.kpi.studentcouncil.crm.tasks.TaskTextProvider;
 
-/** Plain-text view of tasks and resolutions for the search index. */
+/**
+ * Plain-text view of tasks for the search index: title, description, labels, active assignees and subtask titles.
+ */
 @Component
 class TaskTextProviderImpl implements TaskTextProvider {
 
-	static final int MAX_TITLE = 120;
 	private static final int MAX_DEPTH = 64;
 
 	private final TaskRepository tasks;
-	private final ResolutionRepository resolutions;
+	private final TaskAssigneeRepository assignees;
 
-	TaskTextProviderImpl(TaskRepository tasks, ResolutionRepository resolutions) {
+	TaskTextProviderImpl(TaskRepository tasks, TaskAssigneeRepository assignees) {
 		this.tasks = tasks;
-		this.resolutions = resolutions;
+		this.assignees = assignees;
 	}
 
 	@Override
 	@Transactional(readOnly = true)
 	public Optional<TaskText> findTask(UUID taskId) {
-		return tasks.findById(taskId).map(t -> new TaskText(t.getId(), t.getSpaceId(), t.getTitle(),
-				plainText(t.getDescription()), Set.copyOf(t.getLabels()), t.isArchived()));
-	}
-
-	@Override
-	@Transactional(readOnly = true)
-	public Optional<ResolutionText> findResolution(UUID resolutionId) {
-		return resolutions.findById(resolutionId).map(r -> {
-			boolean taskArchived = tasks.findById(r.getTaskId()).map(Task::isArchived).orElse(true);
-			String note = r.getCompletionNote() == null ? "" : "\n" + r.getCompletionNote();
-			return new ResolutionText(r.getId(), r.getTaskId(), titleOf(r.getInstruction()),
-					r.getInstruction() + note, r.isArchived() || taskArchived);
+		return tasks.findById(taskId).map(t -> {
+			List<UUID> assigneeIds = assignees.findByTaskIdAndRemovedAtIsNullOrderByAssignedAtAscIdAsc(t.getId())
+					.stream().map(TaskAssignee::getUserId).distinct().toList();
+			List<String> subtaskTitles = t.getParentTaskId() != null ? List.of()
+					: tasks.findByParentTaskIdOrderByIssuedAtAscIdAsc(t.getId()).stream()
+							.filter(s -> !s.isArchived()).map(Task::getTitle).toList();
+			return new TaskText(t.getId(), t.getSpaceId(), t.getParentTaskId(), t.getTitle(),
+					plainText(t.getDescription()), Set.copyOf(t.getLabels()), assigneeIds, subtaskTitles,
+					t.isArchived());
 		});
 	}
 
 	@Override
 	@Transactional(readOnly = true)
-	public List<UUID> findResolutionIdsOfTask(UUID taskId) {
-		return resolutions.findByTaskId(taskId).stream().map(Resolution::getId).toList();
+	public List<UUID> findActiveTaskIdsAssignedTo(UUID userId) {
+		List<UUID> taskIds = assignees.findByUserIdAndRemovedAtIsNull(userId).stream().map(TaskAssignee::getTaskId)
+				.distinct().toList();
+		if (taskIds.isEmpty()) {
+			return List.of();
+		}
+		return tasks.findByIdIn(taskIds).stream().filter(t -> !t.isArchived()).map(Task::getId).sorted().toList();
 	}
 
 	@Override
 	@Transactional(readOnly = true)
 	public List<UUID> findActiveTaskIds() {
 		return tasks.findByArchivedAtIsNull().stream().map(Task::getId).toList();
-	}
-
-	@Override
-	@Transactional(readOnly = true)
-	public List<UUID> findActiveResolutionIds() {
-		return resolutions.findByArchivedAtIsNull().stream().map(Resolution::getId).toList();
-	}
-
-	/** First non-blank line of the instruction, shortened to {@link #MAX_TITLE} characters. */
-	static String titleOf(String instruction) {
-		String first = instruction == null ? "" : instruction.strip().lines().findFirst().orElse("").strip();
-		return first.length() <= MAX_TITLE ? first : first.substring(0, MAX_TITLE - 1).stripTrailing() + "\u2026";
 	}
 
 	/** Text nodes of a TipTap document, one line per block; blank for null. */

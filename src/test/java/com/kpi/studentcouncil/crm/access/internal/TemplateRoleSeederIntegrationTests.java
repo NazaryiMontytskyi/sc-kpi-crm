@@ -55,8 +55,15 @@ class TemplateRoleSeederIntegrationTests {
 
 	@Test
 	void advisorAndHrPermissions() {
-		assertThat(permissionsOf("Advisor")).doesNotContain("resolutions.create", "voting.cast")
+		assertThat(permissionsOf("Advisor")).doesNotContain("voting.cast", "tasks.assign")
 				.hasSize(TemplateRoleSeeder.VIEW.size());
+		// the retired resolution keys are granted to no template role (RR-3)
+		for (String name : NAMES) {
+			assertThat(permissionsOf(name)).as(name).noneMatch(key -> key.startsWith("resolutions."));
+		}
+		for (String name : List.of("Head", "Deputy Head", "Head of Department", "Head of Division", "Member", "HR")) {
+			assertThat(permissionsOf(name)).as(name).contains("tasks.assign");
+		}
 		assertThat(permissionsOf("HR")).contains("members.create", "members.edit", "members.archive",
 				"members.activity.set");
 		for (String name : List.of("Head", "Deputy Head", "Head of Department")) {
