@@ -1,6 +1,73 @@
 # SC KPI CRM
 
-Internal information system of the Student Council of KPI. Specification: `CONTEXT.md`.
+Internal information system (CRM) of the **Student Council of Igor Sikorsky Kyiv Polytechnic Institute** (СР КПІ). It replaces scattered spreadsheets and chats with one place for the council's people, work and knowledge, and keeps that knowledge across successive council teams.
+
+## Features
+
+| Area | What it does |
+|---|---|
+| **Identity & access** | Session login with CSRF protection and login throttling, forced password change, first Admin bootstrapped from environment variables. A role builder defines permissions; only `Admin` is hardcoded. |
+| **Members & org structure** | Team records, departments (`OrgUnit`), positions bound to roles, and a dictionary of KPI faculties and institutes. |
+| **Task tracker** | Master/detail task list and board, assignees, labels, deadlines, subtasks, attachments and links, saved filters, "My tasks" / "Issued by me", keyboard navigation. |
+| **Knowledge base** | Notion-like spaces and articles with a TipTap editor and versioned history, plus onboarding material. |
+| **Search & notifications** | Global full-text search and in-app notifications. |
+| **Audit** | Every data-changing operation emits an audit event; business entities are archived, never hard-deleted. |
+| **Governance & handover** | Voting and handover between council teams (later roadmap stages). |
+
+Openness is the default: any authenticated user can view everything unless a permission says otherwise. Permissions are enforced on the backend for every operation.
+
+## Tech stack
+
+- **Backend:** Java 21, Spring Boot 4.1 (Spring Framework 7), Spring Modulith, Spring Security, JPA, Flyway, MapStruct, springdoc-openapi. Built with Maven.
+- **Database:** PostgreSQL 16.
+- **Frontend:** React 19, TypeScript, Vite, Mantine, TanStack Query, React Router, TipTap, react-i18next (Ukrainian default, English).
+- **Delivery:** Docker Compose (PostgreSQL, backend, nginx with the SPA and `/api` proxy, scheduled backups); Playwright end-to-end tests.
+
+## Architecture
+
+A **modular monolith**, package-by-feature, with modules `identity`, `members`, `org`, `access`, `tasks`, `knowledge`, `governance`, `handover`, `analytics`, `search`, `notifications`, `audit` and `files`. Modules talk only through public service interfaces and domain events, and Spring Modulith verifies this in tests. The **OpenAPI spec is the contract** between backend and frontend: the TypeScript client is generated from `frontend/openapi/openapi.json`. Times are stored in UTC and shown in `Europe/Kyiv`. Architecture decisions are in `docs/adr/`.
+
+## Repository layout
+
+```
+├── pom.xml · mvnw · .mvn/   backend build
+├── src/                     Java backend only (main/java, main/resources incl. Flyway migrations, test/java)
+├── frontend/                React + TypeScript app (own package.json, e2e/ Playwright suite)
+├── deploy/                  docker-compose files, Dockerfiles, nginx, backup scripts, .env.example
+├── assets/brand/            logos and brand README (only source of brand assets)
+├── docs/                    adr/ (architecture decisions), proposals/, seeds/
+└── PLAN.md                  ordered increments and their status
+```
+
+## Quick start
+
+Prerequisites: Java 21, Docker, Node 22.12+.
+
+```bash
+# backend (dev profile starts PostgreSQL from deploy/docker-compose.dev.yml automatically)
+./mvnw spring-boot:run
+
+# frontend, in a second terminal: http://localhost:5173, proxies /api to :8080
+cd frontend && npm ci && npm run dev
+```
+
+To get a first Admin account on an empty database, set `CRM_BOOTSTRAP_ADMIN_LOGIN` and `CRM_BOOTSTRAP_ADMIN_PASSWORD` (see [First administrator](#first-administrator)). Run the whole stack with Docker Compose: see [Deployment](#deployment-docker-compose).
+
+## Documentation
+
+- `docs/adr/` — architecture decision records (build and versions, authentication, roles, frontend stack, files, search, deployment, sign-in photos, task model).
+- `docs/proposals/` — proposed changes to the product specification.
+- `assets/brand/README.md` — brand rules and assets. Primary brand color `#0700CD`, used only through theme tokens.
+- `PLAN.md` — the increment plan.
+
+## Contributing
+
+Work happens on `feature/*` (or `docs/*`) branches merged into `master` through pull requests. Commit messages follow Conventional Commits and are written in English. Every schema change is a new Flyway migration; UI strings are i18n keys added in both `uk` and `en`; secrets and real personal data are never committed.
+
+---
+
+# Development and operations guide
+
 
 ## Prerequisites
 Java 21, Docker (Postgres via compose and Testcontainers), Node 22.12+ (frontend and the e2e suite).
